@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       test:
-        description: "Gửi tin nhắn thử Telegram"
+        description: "Gui tin nhan thu Telegram"
         type: boolean
         default: false
 
@@ -23,16 +23,16 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Cài thư viện
+      - name: Cai thu vien
         run: pip install yfinance pandas numpy requests
 
-      - name: Chạy bot
+      - name: Chay bot
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python scanner.py ${{ inputs.test && '--test' || '' }}
 
-      - name: Lưu trạng thái
+      - name: Luu trang thai
         run: |
           git config user.name "github-actions"
           git config user.email "actions@github.com"
