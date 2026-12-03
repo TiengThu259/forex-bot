@@ -1,0 +1,237 @@
+import os
+import sys
+import json
+from datetime import datetime, timezone, timedelta
+
+import numpy as np
+import pandas as pd
+import requests
+import yfinance as yf
+
+# ===================== THÔNG SỐ (chỉnh ở đây) =====================
+PAIRS = ["EURUSD", "GBPUSD", "EURGBP", "AUDUSD", "EURAUD", "GBPAUD"]
+TIMEFRAMES = ["H1", "H4"]
+SWING_N = 5            # số nến mỗi bên để xác định đỉnh/đáy swing
+RR = 3.0               # tỷ lệ R:R cho TP (1:3)
+MAX_BARS_TO_CHOCH = 20 # CHoCH phải xảy ra trong tối đa N nến sau cú quét
+RECENT_BARS = 3        # chỉ báo setup mới nếu CHoCH xảy ra trong N nến gần nhất
+SCAN_BARS = 60         # quét lại N nến gần nhất
+SL_BUFFER = 0.1        # đệm SL = 10% khoảng rủi ro
+STATE_FILE = "state.json"
+# ===================================================================
+
+TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
+CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
+VN_TZ = timezone(timedelta(hours=7))
+
+
+def send_telegram(text):
+    if not TOKEN or not CHAT_ID:
+        print("Thiếu TELEGRAM_TOKEN / TELEGRAM_CHAT_ID")
+        print(text)
+        return
+    try:
+        r = requests.post(
+            f"https://api.telegram.org/bot{TOKEN}/sendMessage",
+            data={"chat_id": CHAT_ID, "text": text},
+            timeout=20,
+        )
+        if r.status_code != 200:
+            print("Telegram lỗi:", r.text)
+    except Exception as e:
+        print("Telegram lỗi:", e)
+
+
+def get_data(pair, tf):
+    df = yf.download(
+        f"{pair}=X", interval="1h", period="60d",
+        progress=False, auto_adjust=False,
+    )
+    if df is None or df.empty:
+        return None
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+    df = df[["Open", "High", "Low", "Close"]].dropna()
+    idx = pd.to_datetime(df.index)
+    idx = idx.tz_localize("UTC") if idx.tz is None else idx.tz_convert("UTC")
+    df.index = idx
+    step = timedelta(hours=1)
+    if tf == "H4":
+        df = df.resample("4h", origin="start_day").agg(
+            {"Open": "first", "High": "max", "Low": "min", "Close": "last"}
+        ).dropna()
+        step = timedelta(hours=4)
+    now = datetime.now(timezone.utc)
+    if len(df) and df.index[-1].to_pydatetime() + step > now:
+        df = df.iloc[:-1]  # bỏ nến chưa đóng
+    if len(df) < 60:
+        return None
+    return df
+
+
+def pivots(h, l, n):
+    ph, pl = [], []
+    for i in range(n, len(h) - n):
+        if h[i] == h[i - n:i + n + 1].max():
+            ph.append(i)
+        if l[i] == l[i - n:i + n + 1].min():
+            pl.append(i)
+    return ph, pl
+
+
+def find_setups(h, l, c):
+    """Tìm setup BUY: quét đáy -> CHoCH lên -> FVG tăng. (SELL dùng dữ liệu đảo dấu)"""
+    N = len(c)
+    ph, pl = pivots(h, l, SWING_N)
+    out = []
+    for s in range(max(SWING_N * 2, N - SCAN_BARS), N):
+        cand = [p for p in pl if p + SWING_N < s]
+        if not cand:
+            continue
+        p = cand[-1]
+        lvl = l[p]
+        if s - 1 > p and l[p + 1:s].min() < lvl:
+            continue
+        # 1) Liquidity sweep: râu quét qua đáy rồi đóng cửa quay lại
+        if not (l[s] < lvl and c[s] > lvl):
+            continue
+        hs = [q for q in ph if q + SWING_N <= s]
+        if not hs:
+            continue
+        choch_lvl = h[hs[-1]]
+        # 2) CHoCH: đóng cửa phá đỉnh swing gần nhất
+        c_idx = None
+        for j in range(s + 1, min(N, s + 1 + MAX_BARS_TO_CHOCH)):
+            if l[j] < l[s]:
+                break
+            if c[j] > choch_lvl:
+                c_idx = j
+                break
+        if c_idx is None:
+            continue
+        # 3) FVG tăng trong nhịp đẩy từ điểm quét tới CHoCH
+        k = None
+        for j in range(c_idx, s, -1):
+            if j - 2 >= s - 1 and h[j - 2] < l[j]:
+                k = j
+                break
+        if k is None:
+            continue
+        bottom, top = h[k - 2], l[k]
+        sl_ref = l[s:c_idx + 1].min()
+        risk = top - sl_ref
+        if risk <= 0:
+            continue
+        sl = sl_ref - SL_BUFFER * risk
+        tp = top + RR * (top - sl)
+        status, touch = "pending", None
+        for j in range(c_idx + 1, N):
+            if c[j] < sl:
+                status = "invalid"
+                break
+            if l[j] <= top:
+                status, touch = "touched", j
+                break
+            if h[j] >= tp:
+                status = "invalid"
+                break
+        out.append(dict(s=s, c=c_idx, k=k, top=top, bottom=bottom,
+                        sl=sl, tp=tp, status=status, touch=touch))
+    return out
+
+
+def fmt(x):
+    return f"{x:.5f}"
+
+
+def build_msg(kind, pair, tf, side, st, t_choch):
+    arrow = "🟢 BUY" if side == "BUY" else "🔴 SELL"
+    z1, z2 = sorted([st["top"], st["bottom"]])
+    head = "🔔 SETUP MỚI" if kind == "new" else "🎯 GIÁ ĐÃ CHẠM VÙNG FVG"
+    tail = ("Chờ giá hồi về vùng FVG rồi cân nhắc vào lệnh."
+            if kind == "new" else "Có thể xem xét vào lệnh theo kế hoạch.")
+    t = t_choch.astimezone(VN_TZ).strftime("%d/%m %H:%M")
+    return (
+        f"{head}\n{pair} • {tf} • {arrow}\n"
+        f"Quét thanh khoản ✅ → CHoCH ✅ → FVG ✅\n"
+        f"CHoCH lúc: {t} (GMT+7)\n\n"
+        f"Vùng FVG: {fmt(z1)} – {fmt(z2)}\n"
+        f"Entry: {fmt(st['top'])}\n"
+        f"SL: {fmt(st['sl'])}\n"
+        f"TP (1:{RR:g}): {fmt(st['tp'])}\n\n"
+        f"{tail}\n(Chỉ là gợi ý, tự kiểm tra biểu đồ trước khi vào lệnh.)"
+    )
+
+
+def load_state():
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_state(state):
+    keys = list(state.keys())[-300:]
+    state = {k: state[k] for k in keys}
+    with open(STATE_FILE, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, indent=0)
+
+
+def main():
+    if "--test" in sys.argv:
+        send_telegram("✅ Bot quét tín hiệu đã kết nối Telegram thành công.")
+        return
+
+    state = load_state()
+    for pair in PAIRS:
+        for tf in TIMEFRAMES:
+            try:
+                df = get_data(pair, tf)
+            except Exception as e:
+                print(pair, tf, "lỗi dữ liệu:", e)
+                continue
+            if df is None:
+                print(pair, tf, "không có dữ liệu")
+                continue
+            times = list(df.index)
+            h = df["High"].to_numpy(dtype=float)
+            l = df["Low"].to_numpy(dtype=float)
+            c = df["Close"].to_numpy(dtype=float)
+            N = len(c)
+
+            for side in ("BUY", "SELL"):
+                if side == "BUY":
+                    sets = find_setups(h, l, c)
+                else:
+                    raw = find_setups(-l, -h, -c)
+                    sets = []
+                    for r in raw:
+                        r = dict(r)
+                        for key in ("top", "bottom", "sl", "tp"):
+                            r[key] = -r[key]
+                        sets.append(r)
+
+                for st in sets:
+                    key = f"{pair}|{tf}|{side}|{times[st['s']].isoformat()}"
+                    cur = state.get(key)
+                    if cur in ("done", "touched"):
+                        continue
+                    if st["status"] == "invalid":
+                        if cur is not None:
+                            state[key] = "done"
+                        continue
+                    if cur is None:
+                        if N - 1 - st["c"] > RECENT_BARS:
+                            continue
+                        send_telegram(build_msg("new", pair, tf, side, st, times[st["c"]]))
+                        state[key] = "new"
+                        cur = "new"
+                    if cur == "new" and st["status"] == "touched":
+                        send_telegram(build_msg("touch", pair, tf, side, st, times[st["c"]]))
+                        state[key] = "touched"
+    save_state(state)
+
+
+if __name__ == "__main__":
+    main()
