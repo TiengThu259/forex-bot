@@ -6,12 +6,16 @@ on:
   workflow_dispatch:
     inputs:
       test:
-        description: "Gui tin nhan thu Telegram"
+        description: "Gửi tin nhắn thử Telegram"
         type: boolean
         default: false
 
 permissions:
   contents: write
+
+concurrency:
+  group: forex-scan
+  cancel-in-progress: false
 
 jobs:
   scan:
@@ -23,16 +27,16 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Cai thu vien
+      - name: Cài thư viện
         run: pip install yfinance pandas numpy requests
 
-      - name: Chay bot
+      - name: Chạy bot
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python scanner.py ${{ inputs.test && '--test' || '' }}
 
-      - name: Luu trang thai
+      - name: Lưu trạng thái
         run: |
           git config user.name "github-actions"
           git config user.email "actions@github.com"
