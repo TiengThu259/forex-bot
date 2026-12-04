@@ -9,8 +9,12 @@ import requests
 import yfinance as yf
 
 # ===================== THÔNG SỐ (chỉnh ở đây) =====================
-PAIRS = ["EURUSD", "GBPUSD", "EURGBP", "AUDUSD", "EURAUD", "GBPAUD"]
-TIMEFRAMES = ["M15", "H1", "H4"]
+PAIRS = [
+    "EURUSD", "GBPUSD", "EURGBP", "AUDUSD", "EURAUD", "GBPAUD",
+    "USDJPY", "GBPJPY", "EURJPY",
+    "USDCAD", "AUDCAD", "EURCAD", "GBPCAD",
+]
+TIMEFRAMES = ["M5", "M15", "H1", "H4"]
 SWING_N = 5            # số nến mỗi bên để xác định đỉnh/đáy swing
 RR = 3.0               # tỷ lệ R:R cho TP (1:3)
 MAX_BARS_TO_CHOCH = 20 # CHoCH phải xảy ra trong tối đa N nến sau cú quét
@@ -42,17 +46,24 @@ def send_telegram(text):
         print("Telegram lỗi:", e)
 
 
+_RAW = {}
+
+
 def get_data(pair, tf):
     interval, period = {
         "M5": ("5m", "5d"),
         "M15": ("15m", "10d"),
     }.get(tf, ("1h", "60d"))
-    df = yf.download(
-        f"{pair}=X", interval=interval, period=period,
-        progress=False, auto_adjust=False,
-    )
+    ckey = (pair, interval)
+    if ckey not in _RAW:
+        _RAW[ckey] = yf.download(
+            f"{pair}=X", interval=interval, period=period,
+            progress=False, auto_adjust=False,
+        )
+    df = _RAW[ckey]
     if df is None or df.empty:
         return None
+    df = df.copy()
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
     df = df[["Open", "High", "Low", "Close"]].dropna()
@@ -146,8 +157,8 @@ def find_setups(h, l, c):
     return out
 
 
-def fmt(x):
-    return f"{x:.5f}"
+def fmt(x, pair=""):
+    return f"{x:.3f}" if "JPY" in pair else f"{x:.5f}"
 
 
 def build_msg(kind, pair, tf, side, st, t_choch):
@@ -161,10 +172,10 @@ def build_msg(kind, pair, tf, side, st, t_choch):
         f"{head}\n{pair} • {tf} • {arrow}\n"
         f"Quét thanh khoản ✅ → CHoCH ✅ → FVG ✅\n"
         f"CHoCH lúc: {t} (GMT+7)\n\n"
-        f"Vùng FVG: {fmt(z1)} – {fmt(z2)}\n"
-        f"Entry: {fmt(st['top'])}\n"
-        f"SL: {fmt(st['sl'])}\n"
-        f"TP (1:{RR:g}): {fmt(st['tp'])}\n\n"
+        f"Vùng FVG: {fmt(z1, pair)} – {fmt(z2, pair)}\n"
+        f"Entry: {fmt(st['top'], pair)}\n"
+        f"SL: {fmt(st['sl'], pair)}\n"
+        f"TP (1:{RR:g}): {fmt(st['tp'], pair)}\n\n"
         f"{tail}\n(Chỉ là gợi ý, tự kiểm tra biểu đồ trước khi vào lệnh.)"
     )
 
