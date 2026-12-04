@@ -29,7 +29,7 @@ CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 VN_TZ = timezone(timedelta(hours=7))
 
 
-def send_telegram(text):
+def send_telegram(text, only_first=False):
     # TELEGRAM_CHAT_ID có thể chứa nhiều nơi nhận, cách nhau bằng dấu phẩy
     # ví dụ: 123456789,-1001234567890,@ten_kenh
     chat_ids = [c.strip() for c in CHAT_ID.split(",") if c.strip()]
@@ -37,6 +37,8 @@ def send_telegram(text):
         print("Thiếu TELEGRAM_TOKEN / TELEGRAM_CHAT_ID")
         print(text)
         return
+    if only_first:
+        chat_ids = chat_ids[:1]
     for cid in chat_ids:
         try:
             r = requests.post(
@@ -193,10 +195,43 @@ def load_state():
 
 
 def save_state(state):
+    hb = state.pop("_heartbeat", None)
     keys = list(state.keys())[-300:]
     state = {k: state[k] for k in keys}
+    if hb:
+        state["_heartbeat"] = hb
     with open(STATE_FILE, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False, indent=0)
+
+
+def weekly_heartbeat(state):
+    """Mỗi tuần 1 lần (lượt chạy đầu tiên của thứ 2, giờ UTC) gửi tin kiểm tra."""
+    now = datetime.now(timezone.utc)
+    if now.weekday() != 0:
+        return
+    week = now.strftime("%G-W%V")
+    if state.get("_heartbeat") == week:
+        return
+    count = 0
+    for k in state:
+        if k.startswith("_"):
+            continue
+        try:
+            t = datetime.fromisoformat(k.split("|")[3])
+            if now - t <= timedelta(days=7):
+                count += 1
+        except Exception:
+            pass
+    t_vn = now.astimezone(VN_TZ).strftime("%d/%m %H:%M")
+    send_telegram(
+        "✅ KIỂM TRA HÀNG TUẦN\n"
+        "Bot vẫn hoạt động bình thường.\n"
+        f"Thời gian: {t_vn} (GMT+7)\n"
+        f"Đang quét: {len(PAIRS)} cặp × {len(TIMEFRAMES)} khung\n"
+        f"Setup đã ghi nhận trong 7 ngày qua: {count}",
+        only_first=True,
+    )
+    state["_heartbeat"] = week
 
 
 def main():
@@ -205,6 +240,7 @@ def main():
         return
 
     state = load_state()
+    weekly_heartbeat(state)
     for pair in PAIRS:
         for tf in TIMEFRAMES:
             try:
