@@ -10,7 +10,7 @@ import yfinance as yf
 
 # ===================== THÔNG SỐ (chỉnh ở đây) =====================
 PAIRS = ["EURUSD", "GBPUSD", "EURGBP", "AUDUSD", "EURAUD", "GBPAUD"]
-TIMEFRAMES = ["M5", "M15", "H1", "H4"]
+TIMEFRAMES = ["M15", "H1", "H4"]
 SWING_N = 5            # số nến mỗi bên để xác định đỉnh/đáy swing
 RR = 3.0               # tỷ lệ R:R cho TP (1:3)
 MAX_BARS_TO_CHOCH = 20 # CHoCH phải xảy ra trong tối đa N nến sau cú quét
