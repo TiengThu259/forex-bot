@@ -30,20 +30,24 @@ VN_TZ = timezone(timedelta(hours=7))
 
 
 def send_telegram(text):
-    if not TOKEN or not CHAT_ID:
+    # TELEGRAM_CHAT_ID có thể chứa nhiều nơi nhận, cách nhau bằng dấu phẩy
+    # ví dụ: 123456789,-1001234567890,@ten_kenh
+    chat_ids = [c.strip() for c in CHAT_ID.split(",") if c.strip()]
+    if not TOKEN or not chat_ids:
         print("Thiếu TELEGRAM_TOKEN / TELEGRAM_CHAT_ID")
         print(text)
         return
-    try:
-        r = requests.post(
-            f"https://api.telegram.org/bot{TOKEN}/sendMessage",
-            data={"chat_id": CHAT_ID, "text": text},
-            timeout=20,
-        )
-        if r.status_code != 200:
-            print("Telegram lỗi:", r.text)
-    except Exception as e:
-        print("Telegram lỗi:", e)
+    for cid in chat_ids:
+        try:
+            r = requests.post(
+                f"https://api.telegram.org/bot{TOKEN}/sendMessage",
+                data={"chat_id": cid, "text": text},
+                timeout=20,
+            )
+            if r.status_code != 200:
+                print("Telegram lỗi", cid, r.text)
+        except Exception as e:
+            print("Telegram lỗi", cid, e)
 
 
 _RAW = {}
