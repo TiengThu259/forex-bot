@@ -10,11 +10,11 @@ import yfinance as yf
 
 # ===================== THÔNG SỐ (chỉnh ở đây) =====================
 PAIRS = ["EURUSD", "GBPUSD", "EURGBP", "AUDUSD", "EURAUD", "GBPAUD"]
-TIMEFRAMES = ["H1", "H4"]
+TIMEFRAMES = ["M5", "M15", "H1", "H4"]
 SWING_N = 5            # số nến mỗi bên để xác định đỉnh/đáy swing
 RR = 3.0               # tỷ lệ R:R cho TP (1:3)
 MAX_BARS_TO_CHOCH = 20 # CHoCH phải xảy ra trong tối đa N nến sau cú quét
-RECENT_BARS = 3        # chỉ báo setup mới nếu CHoCH xảy ra trong N nến gần nhất
+RECENT_BARS = {"M5": 4, "M15": 3, "H1": 3, "H4": 3}  # chỉ báo setup mới nếu CHoCH xảy ra trong N nến gần nhất
 SCAN_BARS = 60         # quét lại N nến gần nhất
 SL_BUFFER = 0.1        # đệm SL = 10% khoảng rủi ro
 STATE_FILE = "state.json"
@@ -43,8 +43,12 @@ def send_telegram(text):
 
 
 def get_data(pair, tf):
+    interval, period = {
+        "M5": ("5m", "5d"),
+        "M15": ("15m", "10d"),
+    }.get(tf, ("1h", "60d"))
     df = yf.download(
-        f"{pair}=X", interval="1h", period="60d",
+        f"{pair}=X", interval=interval, period=period,
         progress=False, auto_adjust=False,
     )
     if df is None or df.empty:
@@ -55,7 +59,9 @@ def get_data(pair, tf):
     idx = pd.to_datetime(df.index)
     idx = idx.tz_localize("UTC") if idx.tz is None else idx.tz_convert("UTC")
     df.index = idx
-    step = timedelta(hours=1)
+    step = {"M5": timedelta(minutes=5), "M15": timedelta(minutes=15)}.get(
+        tf, timedelta(hours=1)
+    )
     if tf == "H4":
         df = df.resample("4h", origin="start_day").agg(
             {"Open": "first", "High": "max", "Low": "min", "Close": "last"}
@@ -222,7 +228,7 @@ def main():
                             state[key] = "done"
                         continue
                     if cur is None:
-                        if N - 1 - st["c"] > RECENT_BARS:
+                        if N - 1 - st["c"] > RECENT_BARS[tf]:
                             continue
                         send_telegram(build_msg("new", pair, tf, side, st, times[st["c"]]))
                         state[key] = "new"
