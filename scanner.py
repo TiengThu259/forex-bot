@@ -92,6 +92,20 @@ def get_data(pair, tf):
     return df
 
 
+def last_price(pair, tf):
+    """Giá mới nhất Yahoo trả về lúc bot chạy (kể cả nến chưa đóng)."""
+    interval = {"M5": "5m", "M15": "15m"}.get(tf, "1h")
+    df = _RAW.get((pair, interval))
+    try:
+        if isinstance(df.columns, pd.MultiIndex):
+            df = df.copy()
+            df.columns = df.columns.get_level_values(0)
+        v = df["Close"].dropna()
+        return float(v.iloc[-1]) if len(v) else None
+    except Exception:
+        return None
+
+
 def pivots(h, l, n):
     ph, pl = [], []
     for i in range(n, len(h) - n):
@@ -167,17 +181,19 @@ def fmt(x, pair=""):
     return f"{x:.3f}" if "JPY" in pair else f"{x:.5f}"
 
 
-def build_msg(kind, pair, tf, side, st, t_choch):
+def build_msg(kind, pair, tf, side, st, t_choch, price=None):
     arrow = "🟢 BUY" if side == "BUY" else "🔴 SELL"
     z1, z2 = sorted([st["top"], st["bottom"]])
     head = "🔔 SETUP MỚI" if kind == "new" else "🎯 GIÁ ĐÃ CHẠM VÙNG FVG"
     tail = ("Chờ giá hồi về vùng FVG rồi cân nhắc vào lệnh."
             if kind == "new" else "Có thể xem xét vào lệnh theo kế hoạch.")
     t = t_choch.astimezone(VN_TZ).strftime("%d/%m %H:%M")
+    gia = f"Giá hiện tại: {fmt(price, pair)}\n" if price is not None else ""
     return (
         f"{head}\n{pair} • {tf} • {arrow}\n"
         f"Quét thanh khoản ✅ → CHoCH ✅ → FVG ✅\n"
         f"CHoCH lúc: {t} (GMT+7)\n\n"
+        f"{gia}"
         f"Vùng FVG: {fmt(z1, pair)} – {fmt(z2, pair)}\n"
         f"Entry: {fmt(st['top'], pair)}\n"
         f"SL: {fmt(st['sl'], pair)}\n"
@@ -256,6 +272,7 @@ def main():
             l = df["Low"].to_numpy(dtype=float)
             c = df["Close"].to_numpy(dtype=float)
             N = len(c)
+            price = last_price(pair, tf)
 
             for side in ("BUY", "SELL"):
                 if side == "BUY":
@@ -281,11 +298,11 @@ def main():
                     if cur is None:
                         if N - 1 - st["c"] > RECENT_BARS[tf]:
                             continue
-                        send_telegram(build_msg("new", pair, tf, side, st, times[st["c"]]))
+                        send_telegram(build_msg("new", pair, tf, side, st, times[st["c"]], price))
                         state[key] = "new"
                         cur = "new"
                     if cur == "new" and st["status"] == "touched":
-                        send_telegram(build_msg("touch", pair, tf, side, st, times[st["c"]]))
+                        send_telegram(build_msg("touch", pair, tf, side, st, times[st["c"]], price))
                         state[key] = "touched"
     save_state(state)
 
