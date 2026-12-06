@@ -22,6 +22,13 @@ RECENT_BARS = {"M5": 4, "M15": 3, "H1": 3, "H4": 3}  # chỉ báo setup mới n�
 SCAN_BARS = 60         # quét lại N nến gần nhất
 SL_BUFFER = 0.1        # đệm SL = 10% khoảng rủi ro
 STATE_FILE = "state.json"
+# ---- Chiến lược 2: Rút chân + xác nhận ----
+STRAT2_TIMEFRAMES = ["M15", "H1", "H4"]  # khung quét của chiến lược 2
+MOM_ATR = 2.0      # nhịp đẩy trong 6 nến gần nhất phải dài >= N lần ATR(14)
+TOUCH_ATR = 0.1    # chạm vùng tham chiếu: sai số cho phép = N lần ATR
+WICK_RATIO = 0.5   # râu nến chiếm tối thiểu 50% chiều dài nến
+MIN_RR2 = 1.5      # bỏ qua tín hiệu nếu R:R tới biên ngày nhỏ hơn mức này
+SWING_LOOKBACK = 100  # tìm đỉnh/đáy swing cũ trong N nến gần nhất
 # ===================================================================
 
 TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
@@ -250,6 +257,141 @@ def weekly_heartbeat(state):
     state["_heartbeat"] = week
 
 
+def atr14(h, l, c):
+    prev = np.roll(c, 1)
+    prev[0] = c[0]
+    tr = np.maximum(h - l, np.maximum(np.abs(h - prev), np.abs(l - prev)))
+    return pd.Series(tr).rolling(14).mean().to_numpy()
+
+
+def find_setups2(o, h, l, c, day):
+    """Chiến lược 2 (dạng BUY): động lượng giảm -> chạm đáy cũ -> nến rút chân
+    -> nến giữ giá -> nến tăng xác nhận. SELL dùng dữ liệu đảo dấu."""
+    N = len(c)
+    atr = atr14(h, l, c)
+    _, pl = pivots(h, l, SWING_N)
+    dlow = {}
+    for i in range(N):
+        dlow[day[i]] = min(dlow.get(day[i], l[i]), l[i])
+    days = sorted(dlow)
+    out = []
+    for r in range(max(30, N - SCAN_BARS), N - 2):
+        a = atr[r - 1]
+        if np.isnan(a) or a <= 0:
+            continue
+        rng = h[r] - l[r]
+        if rng <= 0:
+            continue
+        # nến rút chân: râu dưới dài
+        if min(o[r], c[r]) - l[r] < WICK_RATIO * rng:
+            continue
+        # động lượng: nhịp giảm nhanh và mạnh trước đó
+        if h[r - 6:r].max() - l[r] < MOM_ATR * a:
+            continue
+        # vùng tham chiếu: đáy swing cũ hoặc đáy ngày hôm trước
+        levels = []
+        for p in pl:
+            if p >= r - SWING_LOOKBACK and p + SWING_N < r:
+                levels.append((l[p], "đáy swing cũ"))
+        prev_days = [d for d in days if d < day[r]]
+        if prev_days:
+            levels.append((dlow[prev_days[-1]], "đáy ngày hôm trước"))
+        ref = None
+        for lv, name in sorted(levels, key=lambda x: -x[0]):
+            if l[r] <= lv + TOUCH_ATR * a and c[r] >= lv:
+                ref = (lv, name)
+                break
+        if ref is None:
+            continue
+        # giữ giá + xác nhận
+        k = None
+        for j in range(r + 1, min(N, r + 5)):
+            if l[j] < l[r]:
+                break
+            if j >= r + 2 and c[j] > o[j] and c[j] > h[j - 1]:
+                k = j
+                break
+        if k is None:
+            continue
+        entry = c[k]
+        sl_ref = l[r - 6:k + 1].min()
+        risk = entry - sl_ref
+        if risk <= 0:
+            continue
+        sl = sl_ref - SL_BUFFER * risk
+        risk = entry - sl
+        today = day[:k + 1] == day[k]
+        tp = h[:k + 1][today].max()
+        if tp <= entry:
+            continue
+        rr = (tp - entry) / risk
+        if rr < MIN_RR2:
+            continue
+        status = "ok"
+        for j in range(k + 1, N):
+            if c[j] < sl or h[j] >= tp:
+                status = "invalid"
+                break
+        out.append(dict(r=r, k=k, entry=entry, sl=sl, tp=tp, rr=rr,
+                        level=ref[0], ref_name=ref[1], status=status))
+    return out
+
+
+def build_msg2(pair, tf, side, st, t_confirm, price=None):
+    arrow = "🟢 BUY" if side == "BUY" else "🔴 SELL"
+    ref_name = st["ref_name"]
+    if side == "SELL":
+        ref_name = ref_name.replace("đáy", "đỉnh")
+    edge = "đỉnh ngày" if side == "BUY" else "đáy ngày"
+    t = t_confirm.astimezone(VN_TZ).strftime("%d/%m %H:%M")
+    gia = f"Giá hiện tại: {fmt(price, pair)}\n" if price is not None else ""
+    return (
+        "🔔 CHIẾN LƯỢC 2: RÚT CHÂN + XÁC NHẬN\n"
+        f"{pair} • {tf} • {arrow}\n"
+        f"Động lượng ✅ → {ref_name} ✅ → Rút chân ✅ → Xác nhận ✅\n"
+        f"Nến xác nhận lúc: {t} (GMT+7)\n\n"
+        f"{gia}"
+        f"Vùng tham chiếu: {fmt(st['level'], pair)}\n"
+        f"Entry (giá đóng cửa nến xác nhận): {fmt(st['entry'], pair)}\n"
+        f"SL: {fmt(st['sl'], pair)}\n"
+        f"TP ({edge}): {fmt(st['tp'], pair)}\n"
+        f"R:R ≈ 1:{st['rr']:.1f}\n\n"
+        "Vào lệnh ngay khi nến xác nhận đóng cửa, không chờ giá hồi.\n"
+        "(Chỉ là gợi ý, tự kiểm tra biểu đồ trước khi vào lệnh.)"
+    )
+
+
+def run_strategy2(pair, tf, df, times, state, price=None):
+    o = df["Open"].to_numpy(dtype=float)
+    h = df["High"].to_numpy(dtype=float)
+    l = df["Low"].to_numpy(dtype=float)
+    c = df["Close"].to_numpy(dtype=float)
+    N = len(c)
+    # ngày giao dịch forex bắt đầu 22:00 UTC (5 giờ chiều New York, giờ mùa đông)
+    day = np.array([(t + timedelta(hours=2)).date().toordinal() for t in times])
+    for side in ("BUY", "SELL"):
+        if side == "BUY":
+            sets = find_setups2(o, h, l, c, day)
+        else:
+            raw = find_setups2(-o, -l, -h, -c, day)
+            sets = []
+            for r in raw:
+                r = dict(r)
+                for key in ("entry", "sl", "tp", "level"):
+                    r[key] = -r[key]
+                sets.append(r)
+        for st in sets:
+            key = f"{pair}|{tf}|{side}|{times[st['r']].isoformat()}|S2"
+            if key in state:
+                continue
+            if st["status"] == "invalid":
+                continue
+            if N - 1 - st["k"] > RECENT_BARS[tf]:
+                continue
+            send_telegram(build_msg2(pair, tf, side, st, times[st["k"]], price))
+            state[key] = "sent"
+
+
 def main():
     if "--test" in sys.argv:
         send_telegram("✅ Bot quét tín hiệu đã kết nối Telegram thành công.")
@@ -273,6 +415,12 @@ def main():
             c = df["Close"].to_numpy(dtype=float)
             N = len(c)
             price = last_price(pair, tf)
+
+            if tf in STRAT2_TIMEFRAMES:
+                try:
+                    run_strategy2(pair, tf, df, times, state, price)
+                except Exception as e:
+                    print(pair, tf, "lỗi chiến lược 2:", e)
 
             for side in ("BUY", "SELL"):
                 if side == "BUY":
