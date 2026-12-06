@@ -1,8 +1,6 @@
 name: Forex SMC Scanner
 
 on:
-  schedule:
-    - cron: "*/5 * * * 1-5"
   workflow_dispatch:
     inputs:
       test:
