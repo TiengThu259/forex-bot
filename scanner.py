@@ -13,6 +13,9 @@ PAIRS = [
     "EURUSD", "GBPUSD", "EURGBP", "AUDUSD", "EURAUD", "GBPAUD",
     "USDJPY", "GBPJPY", "EURJPY",
     "USDCAD", "AUDCAD", "EURCAD", "GBPCAD",
+    # --- thêm mới ---
+    "CHFJPY", "AUDJPY", "CADJPY", "NZDJPY",
+    "NZDUSD", "USDCHF", "AUDNZD", "EURCHF",
 ]
 TIMEFRAMES = ["M15", "H1", "H4"]
 SWING_N = 5            # số nến mỗi bên để xác định đỉnh/đáy swing
