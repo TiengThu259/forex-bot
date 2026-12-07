@@ -24,7 +24,9 @@ SL_BUFFER = 0.1        # đệm SL = 10% khoảng rủi ro
 STATE_FILE = "state.json"
 # ---- Chiến lược 2: Rút chân + xác nhận ----
 STRAT2_TIMEFRAMES = ["M15", "H1", "H4"]  # khung quét của chiến lược 2
-MOM_ATR = 2.0      # nhịp đẩy trong 6 nến gần nhất phải dài >= N lần ATR(14)
+STRAT1_ENABLED = False  # False = tắt báo Sweep-CHoCH-FVG (chiến lược 1); True = bật lại
+SEND_TOUCH_ALERT = False  # False = không báo tin 🎯 "giá đã chạm vùng FVG" (chỉ có ở chiến lược 1)
+MOM_ATR = 1.7      # nhịp đẩy trong 6 nến gần nhất phải dài >= N lần ATR(14)
 TOUCH_ATR = 0.1    # chạm vùng tham chiếu: sai số cho phép = N lần ATR
 WICK_RATIO = 0.5   # râu nến chiếm tối thiểu 50% chiều dài nến
 MIN_RR2 = 1.5      # bỏ qua tín hiệu nếu R:R tới biên ngày nhỏ hơn mức này
@@ -346,7 +348,7 @@ def build_msg2(pair, tf, side, st, t_confirm, price=None):
     t = t_confirm.astimezone(VN_TZ).strftime("%d/%m %H:%M")
     gia = f"Giá hiện tại: {fmt(price, pair)}\n" if price is not None else ""
     return (
-        "🔔 CHIẾN LƯỢC 2: RÚT CHÂN + XÁC NHẬN\n"
+        "🔔 CHIẾN LƯỢC VÙNG THANH KHOẢN\n"
         f"{pair} • {tf} • {arrow}\n"
         f"Động lượng ✅ → {ref_name} ✅ → Rút chân ✅ → Xác nhận ✅\n"
         f"Nến xác nhận lúc: {t} (GMT+7)\n\n"
@@ -422,7 +424,7 @@ def main():
                 except Exception as e:
                     print(pair, tf, "lỗi chiến lược 2:", e)
 
-            for side in ("BUY", "SELL"):
+            for side in (("BUY", "SELL") if STRAT1_ENABLED else ()):
                 if side == "BUY":
                     sets = find_setups(h, l, c)
                 else:
@@ -449,7 +451,7 @@ def main():
                         send_telegram(build_msg("new", pair, tf, side, st, times[st["c"]], price))
                         state[key] = "new"
                         cur = "new"
-                    if cur == "new" and st["status"] == "touched":
+                    if SEND_TOUCH_ALERT and cur == "new" and st["status"] == "touched":
                         send_telegram(build_msg("touch", pair, tf, side, st, times[st["c"]], price))
                         state[key] = "touched"
     save_state(state)
