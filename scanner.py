@@ -1,7 +1,19 @@
+"""Bot báo tín hiệu theo phương pháp Trading Geek (H4 -> M15 -> M5), gửi ảnh qua Telegram.
+
+Tin 1 (CHẠM): giá chạm vùng cung/cầu M15 thuận xu hướng H4 -> chờ xác nhận, CHƯA vào lệnh.
+Tin 2 (LỆNH): M5 đã quét thanh khoản + market shift -> có Entry, SL, TP 2R.
+Quy tắc và số mặc định lấy từ mục 2, 3, 5, 6 của tài liệu đặc tả. Chỉ dùng nến đã đóng.
+Lệnh bán: đổi dấu giá rồi chạy đúng công thức của lệnh mua.
+
+  python scanner.py          quét và gửi tin mới
+  python scanner.py --test   gửi tin thử kèm ảnh cho người nhận đầu tiên
+"""
+import io
 import os
 import sys
 import json
 from datetime import datetime, timezone, timedelta
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -9,209 +21,493 @@ import requests
 import yfinance as yf
 
 # ===================== THÔNG SỐ (chỉnh ở đây) =====================
-PAIRS = [
-    "EURUSD", "GBPUSD", "EURGBP", "AUDUSD", "EURAUD", "GBPAUD",
-    "USDJPY", "GBPJPY", "EURJPY",
-    "USDCAD", "AUDCAD", "EURCAD", "GBPCAD",
-    # --- thêm mới ---
-    "CHFJPY", "AUDJPY", "CADJPY", "NZDJPY",
-    "NZDUSD", "USDCHF", "AUDNZD", "EURCHF",
-]
-TIMEFRAMES = ["M15", "H1", "H4"]
-SWING_N = 5            # số nến mỗi bên để xác định đỉnh/đáy swing
-RR = 3.0               # tỷ lệ R:R cho TP (1:3)
-MAX_BARS_TO_CHOCH = 20 # CHoCH phải xảy ra trong tối đa N nến sau cú quét
-RECENT_BARS = {"M5": 4, "M15": 3, "H1": 3, "H4": 3}  # chỉ báo setup mới nếu CHoCH xảy ra trong N nến gần nhất
-SCAN_BARS = 60         # quét lại N nến gần nhất
-SL_BUFFER = 0.1        # đệm SL = 10% khoảng rủi ro
+PAIRS = ["GBPUSD", "EURUSD", "USDJPY", "AUDUSD", "USDCAD", "USDCHF"]
+ONLY_FIRST = False        # False = gửi tất cả người nhận; True = chỉ gửi người đầu tiên
+SEND_TOUCH = True         # gửi tin 1 (chạm vùng)
+MAX_AGE_MIN = 40          # chỉ gửi sự kiện xảy ra trong N phút gần nhất (bot gọi 30 phút/lần)
+PIVOT_K = 2               # số nến mỗi bên để xác nhận đỉnh/đáy
+ATR_N = 14
+IMPULSE_BODY = 1.5        # nến bung có thân >= N lần thân trung bình 20 nến trước
+IMBALANCE_ATR = 1.0       # giá phải rời vùng ít nhất N lần ATR
+MIN_ZONE_ATR = 0.2        # bỏ vùng quá mỏng
+USE_DISCOUNT = True       # chỉ mua ở nửa dưới, bán ở nửa trên nhịp H4
+HRL_REBOUND_ATR = 0.5
+ZONE_LEAVE_ATR = 2.0
+LEFT_IND_ATR = 1.0        # inducement loại A
+IND_REACT_ATR = 0.5       # inducement loại B
+DOUBLE_BOTTOM_ATR = 0.1
+SWEEP_MIN_PIPS = 0.5
+SWEEP_MAX_BARS = 3
+SWEEP_REBOUND_ATR = 0.5
+SHIFT_MAX_BARS = 24
+STOP_BUFFER_PIPS = 2
+REWARD_R = 2.0
+MIN_STOP_PIPS = 5
+MAX_STOP_ATR = 2.0
+PENDING_MAX_BARS = 24
+SESSION = (8, 17)         # giờ London, tự đổi theo giờ mùa hè
 STATE_FILE = "state.json"
-# ---- Chiến lược 2: Rút chân + xác nhận ----
-STRAT2_TIMEFRAMES = ["M15", "H1", "H4"]  # khung quét của chiến lược 2
-STRAT1_ENABLED = False  # False = tắt báo Sweep-CHoCH-FVG (chiến lược 1); True = bật lại
-SEND_TOUCH_ALERT = False  # False = không báo tin 🎯 "giá đã chạm vùng FVG" (chỉ có ở chiến lược 1)
-MOM_ATR = 1.7      # nhịp đẩy trong 6 nến gần nhất phải dài >= N lần ATR(14)
-TOUCH_ATR = 0.1    # chạm vùng tham chiếu: sai số cho phép = N lần ATR
-WICK_RATIO = 0.5   # râu nến chiếm tối thiểu 50% chiều dài nến
-MIN_RR2 = 1.5      # bỏ qua tín hiệu nếu R:R tới biên ngày nhỏ hơn mức này
-SWING_LOOKBACK = 100  # tìm đỉnh/đáy swing cũ trong N nến gần nhất
 # ===================================================================
 
 TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 VN_TZ = timezone(timedelta(hours=7))
+LONDON = ZoneInfo("Europe/London")
+M5, M15, H4 = timedelta(minutes=5), timedelta(minutes=15), timedelta(hours=4)
 
 
-def send_telegram(text, only_first=False):
+def send_telegram(text, only_first=False, photo=None):
+    """Gửi chữ, hoặc ảnh kèm chú thích. Trả về True nếu có ít nhất một nơi nhận được."""
     # TELEGRAM_CHAT_ID có thể chứa nhiều nơi nhận, cách nhau bằng dấu phẩy
-    # ví dụ: 123456789,-1001234567890,@ten_kenh
     chat_ids = [c.strip() for c in CHAT_ID.split(",") if c.strip()]
     if not TOKEN or not chat_ids:
         print("Thiếu TELEGRAM_TOKEN / TELEGRAM_CHAT_ID")
         print(text)
-        return
+        return False
     if only_first:
         chat_ids = chat_ids[:1]
+    api, ok = f"https://api.telegram.org/bot{TOKEN}", False
     for cid in chat_ids:
         try:
-            r = requests.post(
-                f"https://api.telegram.org/bot{TOKEN}/sendMessage",
-                data={"chat_id": cid, "text": text},
-                timeout=20,
-            )
-            if r.status_code != 200:
-                print("Telegram lỗi", cid, r.text)
+            r = None
+            if photo:
+                r = requests.post(f"{api}/sendPhoto", data={"chat_id": cid, "caption": text[:1024]},
+                                  files={"photo": ("bieu_do.png", photo, "image/png")}, timeout=40)
+            if r is None or r.status_code != 200:  # không có ảnh, hoặc gửi ảnh lỗi -> gửi chữ
+                if r is not None:
+                    print("Telegram lỗi ảnh", r.status_code)
+                r = requests.post(f"{api}/sendMessage", data={"chat_id": cid, "text": text}, timeout=20)
+            if r.status_code == 200:
+                ok = True
+            else:
+                print("Telegram lỗi", r.status_code)
         except Exception as e:
-            print("Telegram lỗi", cid, e)
+            print("Telegram lỗi", type(e).__name__)  # không in e: có thể chứa token
+    return ok
 
 
-_RAW = {}
-
-
-def get_data(pair, tf):
-    interval, period = {
-        "M5": ("5m", "5d"),
-        "M15": ("15m", "10d"),
-    }.get(tf, ("1h", "60d"))
-    ckey = (pair, interval)
-    if ckey not in _RAW:
-        _RAW[ckey] = yf.download(
-            f"{pair}=X", interval=interval, period=period,
-            progress=False, auto_adjust=False,
-        )
-    df = _RAW[ckey]
+# --------------------------- DỮ LIỆU ---------------------------
+def fetch(pair, interval, period):
+    df = yf.download(f"{pair}=X", interval=interval, period=period, progress=False, auto_adjust=False)
     if df is None or df.empty:
         return None
-    df = df.copy()
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
     df = df[["Open", "High", "Low", "Close"]].dropna()
     idx = pd.to_datetime(df.index)
-    idx = idx.tz_localize("UTC") if idx.tz is None else idx.tz_convert("UTC")
-    df.index = idx
-    step = {"M5": timedelta(minutes=5), "M15": timedelta(minutes=15)}.get(
-        tf, timedelta(hours=1)
-    )
-    if tf == "H4":
-        df = df.resample("4h", origin="start_day").agg(
-            {"Open": "first", "High": "max", "Low": "min", "Close": "last"}
-        ).dropna()
-        step = timedelta(hours=4)
-    now = datetime.now(timezone.utc)
-    if len(df) and df.index[-1].to_pydatetime() + step > now:
-        df = df.iloc[:-1]  # bỏ nến chưa đóng
-    if len(df) < 60:
+    df.index = idx.tz_localize("UTC") if idx.tz is None else idx.tz_convert("UTC")
+    return df[~df.index.duplicated(keep="last")].sort_index()
+
+
+def to_h4(h1):
+    return h1.resample("4h", origin="start_day").agg(
+        {"Open": "first", "High": "max", "Low": "min", "Close": "last"}).dropna()
+
+
+def closed(df, step, now):
+    return df[df.index + step <= now]
+
+
+def get_frames(pair, now):
+    m5, m15, h1 = fetch(pair, "5m", "10d"), fetch(pair, "15m", "30d"), fetch(pair, "1h", "60d")
+    if m5 is None or m15 is None or h1 is None:
         return None
-    return df
+    return closed(m5, M5, now), closed(m15, M15, now), closed(to_h4(h1), H4, now)
 
 
-def last_price(pair, tf):
-    """Giá mới nhất Yahoo trả về lúc bot chạy (kể cả nến chưa đóng)."""
-    interval = {"M5": "5m", "M15": "15m"}.get(tf, "1h")
-    df = _RAW.get((pair, interval))
-    try:
-        if isinstance(df.columns, pd.MultiIndex):
-            df = df.copy()
-            df.columns = df.columns.get_level_values(0)
-        v = df["Close"].dropna()
-        return float(v.iloc[-1]) if len(v) else None
-    except Exception:
+# --------------------------- CẤU TRÚC ---------------------------
+class Bars:
+    def __init__(self, df, sign):
+        o, h, l, c = (df[x].to_numpy(dtype=float) for x in ("Open", "High", "Low", "Close"))
+        self.o, self.c = sign * o, sign * c
+        self.h, self.l = (h, l) if sign > 0 else (-l, -h)
+        self.t = list(df.index.to_pydatetime())
+        pc = np.r_[self.o[:1], self.c[:-1]]
+        tr = np.maximum(self.h, pc) - np.minimum(self.l, pc)
+        self.atr = pd.Series(tr).rolling(ATR_N, min_periods=1).mean().to_numpy()
+
+    def pivot_high(self, i):
+        k, h = PIVOT_K, self.h
+        return i >= k and h[i] > h[i - k:i].max() and h[i] >= h[i + 1:i + k + 1].max()
+
+    def pivot_low(self, i):
+        k, l = PIVOT_K, self.l
+        return i >= k and l[i] < l[i - k:i].min() and l[i] <= l[i + 1:i + k + 1].min()
+
+
+class Structure:
+    """dir: 1 tăng, -1 giảm, 0 chưa rõ. s = chỉ số nến tạo mức strong, w = nến tạo mức weak."""
+    def __init__(self, b):
+        self.b, self.dir, self.s, self.w, self.bos = b, 0, None, None, None
+        self.ph, self.pl = [], []   # pivot đã xác nhận
+
+    def step(self, n):
+        """Xử lý nến n vừa đóng. Trả về 'bos' khi cấu trúc phá lên (BOS tăng hoặc đổi sang tăng)."""
+        b, i = self.b, n - PIVOT_K
+        if i >= 0:
+            if b.pivot_high(i): self.ph.append(i)
+            if b.pivot_low(i): self.pl.append(i)
+        c = b.c[n]
+        lo = lambda a: a + int(np.argmin(b.l[a:n + 1]))
+        hi = lambda a: a + int(np.argmax(b.h[a:n + 1]))
+        if self.dir == 0:
+            if self.ph and c > b.h[self.ph[-1]]:
+                self.dir, self.s, self.w, self.bos = 1, lo(self.ph[-1]), None, n
+                return "bos"
+            if self.pl and c < b.l[self.pl[-1]]:
+                self.dir, self.s, self.w, self.bos = -1, hi(self.pl[-1]), None, n
+            return None
+        if self.dir == 1:
+            if c < b.l[self.s]:
+                self.dir, self.s, self.w, self.bos = -1, hi(self.s), None, n
+            elif self.w is not None and c > b.h[self.w]:
+                self.s, self.w, self.bos = lo(self.w), None, n
+                return "bos"
+            elif self.w is None and self.ph and self.ph[-1] == i and i >= self.bos:
+                self.w = hi(self.bos)
+        else:
+            if c > b.h[self.s]:
+                self.dir, self.s, self.w, self.bos = 1, lo(self.s), None, n
+                return "bos"
+            elif self.w is not None and c < b.l[self.w]:
+                self.s, self.w, self.bos = hi(self.w), None, n
+            elif self.w is None and self.pl and self.pl[-1] == i and i >= self.bos:
+                self.w = lo(self.bos)
         return None
 
-
-def pivots(h, l, n):
-    ph, pl = [], []
-    for i in range(n, len(h) - n):
-        if h[i] == h[i - n:i + n + 1].max():
-            ph.append(i)
-        if l[i] == l[i - n:i + n + 1].min():
-            pl.append(i)
-    return ph, pl
+    def top(self, n):
+        """Chỉ số đỉnh B của nhịp tăng: weakHigh, chưa có thì đỉnh cao nhất từ BOS."""
+        return self.w if self.w is not None else self.bos + int(np.argmax(self.b.h[self.bos:n + 1]))
 
 
-def find_setups(h, l, c):
-    """Tìm setup BUY: quét đáy -> CHoCH lên -> FVG tăng. (SELL dùng dữ liệu đảo dấu)"""
-    N = len(c)
-    ph, pl = pivots(h, l, SWING_N)
-    out = []
-    for s in range(max(SWING_N * 2, N - SCAN_BARS), N):
-        cand = [p for p in pl if p + SWING_N < s]
-        if not cand:
-            continue
-        p = cand[-1]
-        lvl = l[p]
-        if s - 1 > p and l[p + 1:s].min() < lvl:
-            continue
-        # 1) Liquidity sweep: râu quét qua đáy rồi đóng cửa quay lại
-        if not (l[s] < lvl and c[s] > lvl):
-            continue
-        hs = [q for q in ph if q + SWING_N <= s]
-        if not hs:
-            continue
-        choch_lvl = h[hs[-1]]
-        # 2) CHoCH: đóng cửa phá đỉnh swing gần nhất
-        c_idx = None
-        for j in range(s + 1, min(N, s + 1 + MAX_BARS_TO_CHOCH)):
-            if l[j] < l[s]:
-                break
-            if c[j] > choch_lvl:
-                c_idx = j
-                break
-        if c_idx is None:
-            continue
-        # 3) FVG tăng trong nhịp đẩy từ điểm quét tới CHoCH
-        k = None
-        for j in range(c_idx, s, -1):
-            if j - 2 >= s - 1 and h[j - 2] < l[j]:
-                k = j
-                break
-        if k is None:
-            continue
-        bottom, top = h[k - 2], l[k]
-        sl_ref = l[s:c_idx + 1].min()
-        risk = top - sl_ref
-        if risk <= 0:
-            continue
-        sl = sl_ref - SL_BUFFER * risk
-        tp = top + RR * (top - sl)
-        status, touch = "pending", None
-        for j in range(c_idx + 1, N):
-            if c[j] < sl:
-                status = "invalid"
-                break
-            if l[j] <= top:
-                status, touch = "touched", j
-                break
-            if h[j] >= tp:
-                status = "invalid"
-                break
-        out.append(dict(s=s, c=c_idx, k=k, top=top, bottom=bottom,
-                        sl=sl, tp=tp, status=status, touch=touch))
-    return out
+def build_zone(b, p, n):
+    """Pivot method: vùng = trọn nến p. None nếu không đủ mất cân bằng."""
+    if p < 21 or p >= n:
+        return None
+    lo, hi = b.l[p], b.h[p]
+    body = np.abs(b.c - b.o)
+    seg = slice(p + 1, n + 1)
+    big = ((b.c[seg] > b.o[seg]) & (body[seg] >= IMPULSE_BODY * body[p - 20:p].mean())).any()
+    if not big or b.c[seg].max() - hi < IMBALANCE_ATR * b.atr[p - 1] or hi - lo < MIN_ZONE_ATR * b.atr[n]:
+        return None
+    return {"p": p, "bos": n, "low": lo, "high": hi, "mid": (lo + hi) / 2,
+            "dead": False, "mitigated": False, "used": False}
 
 
-def fmt(x, pair=""):
-    return f"{x:.3f}" if "JPY" in pair else f"{x:.5f}"
+# --------------------------- MÁY TRẠNG THÁI ---------------------------
+class Engine:
+    """Chạy lại toàn bộ nến M5 theo thứ tự thời gian, ghi các sự kiện vào self.events."""
+    def __init__(self, m5, m15, h4, pip, sign):
+        self.sign, self.pip = sign, pip
+        self.m5, self.m15, self.h4 = Bars(m5, sign), Bars(m15, sign), Bars(h4, sign)
+        self.st15, self.st4 = Structure(self.m15), Structure(self.h4)
+        self.zones, self.locks, self.events = [], {}, []
+        self.last_ph = None          # đỉnh nội bộ M15 gần nhất chưa bị phá
+        self.n15 = self.n4 = -1
+        self.ph5, self.pl5 = [], []
+        self.reset()
+
+    def reset(self):
+        self.state, self.active, self.I, self.setup = "WaitZone", None, None, None
+
+    def run(self):
+        for i, t in enumerate(self.m5.t):
+            now = t + M5
+            while self.n4 + 1 < len(self.h4.t) and self.h4.t[self.n4 + 1] + H4 <= now:
+                self.n4 += 1
+                self.st4.step(self.n4)
+            while self.n15 + 1 < len(self.m15.t) and self.m15.t[self.n15 + 1] + M15 <= now:
+                self.n15 += 1
+                self.step15(self.n15)
+            if self.n15 >= 0 and self.n4 >= 0:
+                self.step5(i)
+            for z in self.zones:     # đánh dấu sau step5: lần chạm này vẫn được xét
+                if t >= self.m15.t[z["bos"]] + M15 and self.m5.l[i] <= z["mid"]:
+                    z["mitigated"] = True
+        return self
+
+    def step15(self, n):
+        b, st = self.m15, self.st15
+        ev = st.step(n)
+        if st.ph and st.ph[-1] == n - PIVOT_K:
+            self.last_ph = st.ph[-1]
+        ps = {st.s} if ev == "bos" else set()
+        if self.last_ph is not None and b.c[n] > b.h[self.last_ph]:   # BOS nội bộ
+            ps.add(self.last_ph + int(np.argmin(b.l[self.last_ph:n + 1])))
+            self.last_ph = None
+        for p in ps:
+            if all(z["p"] != p for z in self.zones):
+                z = build_zone(b, p, n)
+                if z: self.zones.append(z)
+        for z in self.zones:
+            if b.c[n] < z["low"]: z["dead"] = True
+            # trước khi có dữ liệu M5 thì đánh dấu đã dùng bằng nến M15
+            if n > z["bos"] and b.t[n] < self.m5.t[0] and b.l[n] <= z["mid"]: z["mitigated"] = True
+        self.zones = [z for z in self.zones if not z["dead"] or z is self.active][-60:]
+        if self.active and self.state != "InTrade" and (self.active["dead"] or
+                                                        (ev == "bos" and self.state != "WaitFill")):
+            self.reset()
+
+    def is_hrl(self, B):
+        b, st, n = self.m15, self.st15, self.n15
+        q = [i for i in st.ph if st.bos < i < B]
+        if not q or b.h[B] <= b.h[q[-1]]:
+            return False
+        Q = b.h[q[-1]]
+        hit = [j for j in range(B, min(B + 3, n + 1)) if b.c[j] < Q and b.h[B] - b.c[j] >= HRL_REBOUND_ATR * b.atr[j]]
+        pl = [i for i in st.pl if i < B]
+        return bool(hit and pl and (b.c[hit[0]:n + 1] < b.l[pl[-1]]).any())
+
+    def pick(self):
+        """Trả về (near, extreme, loại, vùng cần chờ)."""
+        st = self.st15
+        A, B = st.s, st.top(self.n15)
+        ok = [z for z in self.zones if not (z["dead"] or z["mitigated"] or z["used"])]
+        ext = next((z for z in ok if z["p"] == A), None)
+        near = max((z for z in ok if A < z["p"] < B), key=lambda z: z["high"], default=None)
+        kind = self.locks.get((A, B)) or ("HRL" if self.is_hrl(B) else "LRL")
+        return near, ext, kind, (ext if kind == "HRL" else near or ext), (A, B)
+
+    def eq4(self):
+        b, st = self.h4, self.st4
+        top = b.h[st.w] if st.w is not None else b.h[st.s:self.n4 + 1].max()
+        return (b.l[st.s] + top) / 2
+
+    def emit(self, kind, i, **kw):
+        z = self.active
+        self.events.append(dict(kind=kind, i=i, time=self.m5.t[i] + M5, zone=dict(z), n15=self.n15,
+                                zone_time=self.m15.t[z["p"]], **kw))
+        return self.events[-1]
+
+    def step5(self, i):
+        b = self.m5
+        j = i - PIVOT_K
+        new_pl = False
+        if j >= 0:
+            if b.pivot_high(j): self.ph5.append(j)
+            if b.pivot_low(j): self.pl5.append(j); new_pl = True
+        if self.state == "InTrade":
+            s = self.setup
+            if b.l[i] <= s["sl"]: s["status"] = "sl"; self.reset()
+            elif b.h[i] >= s["tp"]: s["status"] = "tp"; self.reset()
+            return
+        if self.st4.dir != 1 or self.st15.dir != 1:
+            if self.setup: self.setup["status"] = "huy"
+            self.reset(); return
+        atr, atr15 = b.atr[i], self.m15.atr[self.n15]
+        if self.state == "WaitZone":
+            near, _, kind, z, key = self.pick()
+            if near and b.l[i] <= near["high"]: self.locks.setdefault(key, kind)
+            if z is None or b.l[i] > z["high"] or b.t[i] < self.m15.t[z["bos"]] + M15: return
+            if USE_DISCOUNT and z["mid"] > self.eq4(): return
+            self.active, self.touch = z, i
+            self.emit("touch", i, loai=kind, cho="extreme" if z["p"] == self.st15.s else "near")
+            self.I = self.left_inducement(z, i, atr15)
+            if self.I is not None and self.ph5:
+                self.M, self.sw, self.state = b.h[self.ph5[-1]], i, "CheckSweep"
+            else:
+                self.I, self.state = None, "WaitInducement"
+        elif self.state == "WaitInducement":
+            z = self.active
+            if new_pl and j >= self.touch and z["low"] <= b.l[j] <= z["high"]:
+                self.I, self.Ii, self.state = b.l[j], j, "WaitSweep"
+        elif self.state == "WaitSweep":
+            if new_pl and j > self.Ii and abs(b.l[j] - self.I) <= DOUBLE_BOTTOM_ATR * atr:
+                self.I = min(self.I, b.l[j])
+            if b.l[i] < self.I - SWEEP_MIN_PIPS * self.pip:
+                R = b.h[self.Ii + 1:i].max()
+                if R - self.I < IND_REACT_ATR * atr:
+                    self.I, self.state = None, "WaitInducement"
+                else:
+                    self.M, self.sw, self.state = R, i, "CheckSweep"
+        if self.state == "CheckSweep":
+            self.low = b.l[self.sw:i + 1].min()
+            if b.c[i] > self.I and b.c[i] - self.low >= SWEEP_REBOUND_ATR * atr and self.M > self.I:
+                self.valid, self.state = i, "WaitShift"
+                if b.c[i] > self.M: self.place(i, atr15)
+            elif i - self.sw + 1 >= SWEEP_MAX_BARS:
+                self.I, self.state = None, "WaitInducement"
+        elif self.state == "WaitShift":
+            if b.l[i] < self.low or i - self.valid > SHIFT_MAX_BARS:
+                self.I, self.state = None, "WaitInducement"
+            elif b.c[i] > self.M:
+                self.place(i, atr15)
+        elif self.state == "WaitFill":
+            s = self.setup
+            if b.l[i] <= s["entry"]:
+                s["status"], s["fill"], self.active["used"], self.state = "khop", b.t[i], True, "InTrade"
+                if b.l[i] <= s["sl"]: s["status"] = "sl"; self.reset()
+            elif b.h[i] >= s["tp"] or i - s["i"] >= PENDING_MAX_BARS or not in_session(b.t[i] + M5):
+                s["status"], self.active["used"] = "huy", True
+                self.reset()
+        if self.state in ("WaitInducement", "WaitSweep", "CheckSweep", "WaitShift") and \
+                b.h[i] > self.active["high"] + ZONE_LEAVE_ATR * atr15:
+            self.active["used"] = True
+            self.reset()
+
+    def left_inducement(self, z, i, atr15):
+        b, t0 = self.m5, self.m15.t[z["bos"]] + M15
+        for j in reversed(self.pl5):
+            if b.t[j] < t0: break
+            if j < i and z["high"] < b.l[j] <= z["high"] + LEFT_IND_ATR * atr15 and \
+                    (j + 1 == i or b.l[j + 1:i].min() >= b.l[j]) and b.l[i] < b.l[j] - SWEEP_MIN_PIPS * self.pip:
+                return b.l[j]
+        return None
+
+    def place(self, i, atr15):
+        b = self.m5
+        e = self.sw + int(np.argmin(b.l[self.sw:i + 1]))
+        E, SL = b.h[e], b.l[e] - STOP_BUFFER_PIPS * self.pip
+        R1 = E - SL
+        room = self.m15.h[self.st15.top(self.n15)] - E
+        eps = 1e-9
+        if not in_session(b.t[i] + M5) or R1 < MIN_STOP_PIPS * self.pip - eps or R1 > MAX_STOP_ATR * atr15 \
+                or room < REWARD_R * R1 - eps or b.c[i] <= E:
+            self.reset(); return
+        self.setup = self.emit("order", i, entry=E, sl=SL, tp=E + REWARD_R * R1, sweep=e, shift=i,
+                               M=self.M, I=self.I, touch=self.touch, status="cho")
+        self.state = "WaitFill"
 
 
-def build_msg(kind, pair, tf, side, st, t_choch, price=None):
-    arrow = "🟢 BUY" if side == "BUY" else "🔴 SELL"
-    z1, z2 = sorted([st["top"], st["bottom"]])
-    head = "🔔 SETUP MỚI" if kind == "new" else "🎯 GIÁ ĐÃ CHẠM VÙNG FVG"
-    tail = ("Chờ giá hồi về vùng FVG rồi cân nhắc vào lệnh."
-            if kind == "new" else "Có thể xem xét vào lệnh theo kế hoạch.")
-    t = t_choch.astimezone(VN_TZ).strftime("%d/%m %H:%M")
-    gia = f"Giá hiện tại: {fmt(price, pair)}\n" if price is not None else ""
-    return (
-        f"{head}\n{pair} • {tf} • {arrow}\n"
-        f"Quét thanh khoản ✅ → CHoCH ✅ → FVG ✅\n"
-        f"CHoCH lúc: {t} (GMT+7)\n\n"
-        f"{gia}"
-        f"Vùng FVG: {fmt(z1, pair)} – {fmt(z2, pair)}\n"
-        f"Entry: {fmt(st['top'], pair)}\n"
-        f"SL: {fmt(st['sl'], pair)}\n"
-        f"TP (1:{RR:g}): {fmt(st['tp'], pair)}\n\n"
-        f"{tail}\n(Chỉ là gợi ý, tự kiểm tra biểu đồ trước khi vào lệnh.)"
-    )
+def in_session(t):
+    x = t.astimezone(LONDON)
+    return x.weekday() < 5 and SESSION[0] <= x.hour + x.minute / 60 <= SESSION[1]
+
+
+# --------------------------- ẢNH VÀ CHỮ ---------------------------
+def pip_of(pair):
+    return 0.01 if "JPY" in pair else 0.0001
+
+
+def fmt(x, pair):
+    return f"{x:.{3 if 'JPY' in pair else 5}f}"
+
+
+def real(ev, sign):
+    """Đổi giá về dấu thật (lệnh bán chạy trên giá đổi dấu)."""
+    z = ev["zone"]
+    r = {k: sign * ev[k] for k in ("entry", "sl", "tp", "M", "I") if k in ev}
+    r["top"], r["bot"] = (z["high"], z["low"]) if sign > 0 else (-z["low"], -z["high"])
+    return r
+
+
+def draw(pair, ev, sign, m5, m15):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.patches import Rectangle
+    UP, DOWN, INK, GRID = "#1D9E75", "#D85A30", "#2C2C2C", "#E6E6E6"
+    ZC = "#378ADD" if sign > 0 else "#C2457A"
+    r, order = real(ev, sign), ev["kind"] == "order"
+    vn = lambda t: t.astimezone(VN_TZ)
+
+    def candles(ax, df, extra):
+        o, h, l, c = (df[x].to_numpy(float) for x in ("Open", "High", "Low", "Close"))
+        col = [UP if b >= a else DOWN for a, b in zip(o, c)]
+        x = np.arange(len(df))
+        ax.vlines(x, l, h, color=col, lw=1)
+        ax.bar(x, np.maximum(np.abs(c - o), (h.max() - l.min()) * 5e-4), .68, np.minimum(o, c), color=col)
+        ax.set_xlim(-1, len(df) + extra)
+        tk = np.linspace(0, len(df) - 1, 5).astype(int)
+        ax.set_xticks(tk, [vn(df.index[i]).strftime("%H:%M\n%d/%m") for i in tk])
+        ax.yaxis.tick_right()
+        ax.yaxis.set_major_formatter(lambda v, _: fmt(v, pair))
+        ax.tick_params(length=0, labelsize=11, colors="#5E5E5E")
+        ax.grid(color=GRID, lw=.6); ax.set_axisbelow(True)
+        for s in ax.spines.values(): s.set_visible(False)
+        return h.max(), l.min()
+
+    def zone(ax, x0, x1):
+        ax.add_patch(Rectangle((x0, r["bot"]), x1 - x0, r["top"] - r["bot"], fc=ZC, alpha=.22, ec=ZC, lw=1.2, zorder=.5))
+        ax.plot([x0, x1], [(r["top"] + r["bot"]) / 2] * 2, color=ZC, lw=.9, ls=(0, (4, 3)), zorder=.6)
+
+    def note(ax, x, y, text, up, col=INK, dx=0, gap=46):
+        ax.annotate(text, (x, y), xytext=(dx, gap if up else -gap), textcoords="offset points", ha="center",
+                    va="bottom" if up else "top", fontsize=12, color=col, fontweight="bold",
+                    arrowprops=dict(arrowstyle="-|>", color=col, lw=1.6),
+                    bbox=dict(fc="white", ec="none", alpha=.85, pad=1.5), zorder=9)
+
+    fig, axs = plt.subplots(2 if order else 1, 1, figsize=(10.8, 13.5 if order else 9.6), dpi=100, squeeze=False,
+                            gridspec_kw=dict(height_ratios=[1, 1.15]) if order else None)
+    ax, tz = axs[0][0], pd.Timestamp(ev["zone_time"])
+    ten = "VÙNG CẦU" if sign > 0 else "VÙNG CUNG"
+    # --- M15 ---
+    # nến M15 chứa lúc chạm có thể chưa đóng -> ghép từ M5 đã có tới lúc báo
+    t_ev = pd.Timestamp(ev["time"])
+    d5 = m5[m5.index < t_ev]
+    a = m15[m15.index + M15 <= t_ev]
+    part = d5[d5.index >= a.index[-1] + M15]
+    if len(part):
+        a = pd.concat([a, part.resample("15min").agg({"Open": "first", "High": "max", "Low": "min", "Close": "last"}).dropna()])
+    pos = a.index.get_loc(tz)
+    a = a.iloc[max(0, min(pos - 15, len(a) - 90)):]
+    a = a.iloc[-220:]
+    x0 = max(a.index.searchsorted(tz), 0) - .5
+    hi, lo = candles(ax, a, 6)
+    zone(ax, x0, len(a) + 6)
+    hi, lo = max(hi, r["top"]), min(lo, r["bot"])
+    pad = (hi - lo) * .16
+    ax.set_ylim(lo - pad, hi + pad * .5)
+    ax.text(x0 + .6, r["bot"] - (hi - lo) * .012 if sign > 0 else r["top"] + (hi - lo) * .012,
+            f"{ten}  {fmt(r['bot'], pair)} – {fmt(r['top'], pair)}", color=ZC, fontsize=12, fontweight="bold",
+            va="top" if sign > 0 else "bottom")
+    tt = m5.index[ev["touch"] if order else ev["i"]]
+    xt = int(a.index.searchsorted(tt, side="right")) - 1
+    yt = a["Low" if sign > 0 else "High"].iloc[xt]
+    note(ax, xt, a["High" if sign > 0 else "Low"].iloc[xt], "Giá chạm vùng", sign > 0, dx=-30)
+    ax.set_title("Khung M15", loc="left", fontsize=13, color="#5E5E5E")
+    # --- M5 ---
+    if order:
+        ax = axs[1][0]
+        k0 = max(0, ev["touch"] - 20)
+        b = m5.iloc[k0:max(ev["i"] + 1, k0 + 45)]
+        b = b[b.index < t_ev]
+        n, ext = len(b), max(14, int(len(b) * .3))
+        hi, lo = candles(ax, b, ext)
+        zone(ax, -1, n + ext)
+        xe = ev["sweep"] - k0
+        for a0, a1, col in ((r["entry"], r["tp"], UP), (r["entry"], r["sl"], DOWN)):
+            ax.add_patch(Rectangle((n, min(a0, a1)), ext, abs(a1 - a0), fc=col, alpha=.16, ec="none"))
+        for lab, y, col in (("TP", r["tp"], UP), ("Entry", r["entry"], INK), ("SL", r["sl"], DOWN)):
+            ax.plot([xe if lab == "Entry" else n, n + ext], [y, y], color=col, lw=1.6)
+            ax.text(n + ext - .4, y, f"{lab} {fmt(y, pair)}", color=col, fontsize=12, fontweight="bold", ha="right",
+                    va="bottom" if ((lab != "SL") == (sign > 0)) else "top")
+        hi, lo = max(hi, r["tp"], r["sl"]), min(lo, r["tp"], r["sl"])
+        pad = (hi - lo) * .16
+        ax.set_ylim(lo - pad, hi + pad)
+        side = "Low" if sign > 0 else "High"
+        note(ax, xe, b[side].iloc[xe], "Quét thanh khoản", sign < 0, dx=-20, gap=28)
+        xs = ev["shift"] - k0
+        note(ax, xs, b["High" if sign > 0 else "Low"].iloc[xs], "Market shift", sign > 0, dx=-34, gap=34)
+        ax.plot([max(0, xe - 8), xs + .5], [r["M"]] * 2, color=INK, lw=1, ls=(0, (4, 3)))
+        ax.set_title("Khung M5: xác nhận", loc="left", fontsize=13, color="#5E5E5E")
+    head = f"{pair}  {'MUA' if sign > 0 else 'BÁN'}  ·  " + ("Đủ điều kiện theo phương pháp" if order else "Chạm vùng, chờ xác nhận")
+    fig.suptitle(head, x=.03, y=.985, ha="left", fontsize=19, fontweight="bold", color=INK)
+    fig.text(.03, .012, f"Lúc {vn(ev['time']).strftime('%H:%M %d/%m/%Y')} giờ VN · Trading Geek H4/M15/M5 · giá Yahoo", fontsize=11, color="#5E5E5E")
+    fig.tight_layout(rect=(.01, .03, .99, .955))
+    buf = io.BytesIO(); fig.savefig(buf, format="png", facecolor="white"); plt.close(fig)
+    return buf.getvalue()
+
+
+def build_msg(pair, ev, sign):
+    r, buy = real(ev, sign), sign > 0
+    p = lambda x: fmt(x, pair)
+    t = ev["time"].astimezone(VN_TZ).strftime("%H:%M %d/%m")
+    zone = f"{'Vùng cầu' if buy else 'Vùng cung'} M15: {p(r['bot'])} – {p(r['top'])}"
+    trend = f"Xu hướng H4 và M15: {'tăng' if buy else 'giảm'}"
+    if ev["kind"] == "touch":
+        return (f"🎯 {pair} – GIÁ CHẠM {'VÙNG CẦU' if buy else 'VÙNG CUNG'}\n"
+                f"{zone}\n{trend}\nLúc: {t} (giờ VN)\n\n"
+                f"⏳ CHƯA vào lệnh. Chờ M5 quét thanh khoản rồi đóng cửa {'vượt đỉnh' if buy else 'thủng đáy'} gần nhất.\n"
+                f"❌ Bỏ vùng nếu M15 đóng cửa {'dưới ' + p(r['bot']) if buy else 'trên ' + p(r['top'])}.")
+    pips = abs(r["entry"] - r["sl"]) / pip_of(pair)
+    st = {"khop": "Giá đã hồi về Entry trước khi tin này được gửi, kiểm tra giá hiện tại."}.get(
+        ev["status"], "Lệnh chờ, giá chưa hồi về Entry.")
+    return (f"{'🟢' if buy else '🔴'} {pair} – {'MUA' if buy else 'BÁN'}: ĐỦ ĐIỀU KIỆN THEO PHƯƠNG PHÁP\n"
+            f"{'Buy' if buy else 'Sell'} limit: {p(r['entry'])}\nSL: {p(r['sl'])} ({pips:.1f} pip)\n"
+            f"TP: {p(r['tp'])} ({REWARD_R:g}R)\n{zone}\n{trend}\nLúc: {t} (giờ VN)\n\n{st}\n"
+            f"Hủy nếu quá {PENDING_MAX_BARS * 5 // 60} giờ chưa khớp.\n"
+            "⚠️ Chưa lọc tin mạnh và spread. Phương pháp chưa backtest xong, không bảo đảm thắng.")
 
 
 def load_state():
@@ -255,209 +551,68 @@ def weekly_heartbeat(state):
         "✅ KIỂM TRA HÀNG TUẦN\n"
         "Bot vẫn hoạt động bình thường.\n"
         f"Thời gian: {t_vn} (GMT+7)\n"
-        f"Đang quét: {len(PAIRS)} cặp × {len(TIMEFRAMES)} khung\n"
-        f"Setup đã ghi nhận trong 7 ngày qua: {count}",
+        f"Đang quét: {len(PAIRS)} cặp, phương pháp Trading Geek (H4/M15/M5)\n"
+        f"Tin đã gửi trong 7 ngày qua: {count}",
         only_first=True,
     )
     state["_heartbeat"] = week
 
 
-def atr14(h, l, c):
-    prev = np.roll(c, 1)
-    prev[0] = c[0]
-    tr = np.maximum(h - l, np.maximum(np.abs(h - prev), np.abs(l - prev)))
-    return pd.Series(tr).rolling(14).mean().to_numpy()
-
-
-def find_setups2(o, h, l, c, day):
-    """Chiến lược 2 (dạng BUY): động lượng giảm -> chạm đáy cũ -> nến rút chân
-    -> nến giữ giá -> nến tăng xác nhận. SELL dùng dữ liệu đảo dấu."""
-    N = len(c)
-    atr = atr14(h, l, c)
-    _, pl = pivots(h, l, SWING_N)
-    dlow = {}
-    for i in range(N):
-        dlow[day[i]] = min(dlow.get(day[i], l[i]), l[i])
-    days = sorted(dlow)
+def scan_pair(pair, frames):
+    """Trả về danh sách (sign, sự kiện) theo thứ tự thời gian."""
     out = []
-    for r in range(max(30, N - SCAN_BARS), N - 2):
-        a = atr[r - 1]
-        if np.isnan(a) or a <= 0:
-            continue
-        rng = h[r] - l[r]
-        if rng <= 0:
-            continue
-        # nến rút chân: râu dưới dài
-        if min(o[r], c[r]) - l[r] < WICK_RATIO * rng:
-            continue
-        # động lượng: nhịp giảm nhanh và mạnh trước đó
-        if h[r - 6:r].max() - l[r] < MOM_ATR * a:
-            continue
-        # vùng tham chiếu: đáy swing cũ hoặc đáy ngày hôm trước
-        levels = []
-        for p in pl:
-            if p >= r - SWING_LOOKBACK and p + SWING_N < r:
-                levels.append((l[p], "đáy swing cũ"))
-        prev_days = [d for d in days if d < day[r]]
-        if prev_days:
-            levels.append((dlow[prev_days[-1]], "đáy ngày hôm trước"))
-        ref = None
-        for lv, name in sorted(levels, key=lambda x: -x[0]):
-            if l[r] <= lv + TOUCH_ATR * a and c[r] >= lv:
-                ref = (lv, name)
-                break
-        if ref is None:
-            continue
-        # giữ giá + xác nhận
-        k = None
-        for j in range(r + 1, min(N, r + 5)):
-            if l[j] < l[r]:
-                break
-            if j >= r + 2 and c[j] > o[j] and c[j] > h[j - 1]:
-                k = j
-                break
-        if k is None:
-            continue
-        entry = c[k]
-        sl_ref = l[r - 6:k + 1].min()
-        risk = entry - sl_ref
-        if risk <= 0:
-            continue
-        sl = sl_ref - SL_BUFFER * risk
-        risk = entry - sl
-        today = day[:k + 1] == day[k]
-        tp = h[:k + 1][today].max()
-        if tp <= entry:
-            continue
-        rr = (tp - entry) / risk
-        if rr < MIN_RR2:
-            continue
-        status = "ok"
-        for j in range(k + 1, N):
-            if c[j] < sl or h[j] >= tp:
-                status = "invalid"
-                break
-        out.append(dict(r=r, k=k, entry=entry, sl=sl, tp=tp, rr=rr,
-                        level=ref[0], ref_name=ref[1], status=status))
-    return out
+    for sign in (1, -1):
+        out += [(sign, e) for e in Engine(*frames, pip_of(pair), sign).run().events]
+    return sorted(out, key=lambda x: x[1]["time"])
 
 
-def build_msg2(pair, tf, side, st, t_confirm, price=None):
-    arrow = "🟢 BUY" if side == "BUY" else "🔴 SELL"
-    ref_name = st["ref_name"]
-    if side == "SELL":
-        ref_name = ref_name.replace("đáy", "đỉnh")
-    edge = "đỉnh ngày" if side == "BUY" else "đáy ngày"
-    t = t_confirm.astimezone(VN_TZ).strftime("%d/%m %H:%M")
-    gia = f"Giá hiện tại: {fmt(price, pair)}\n" if price is not None else ""
-    return (
-        "🔔 CHIẾN LƯỢC VÙNG THANH KHOẢN\n"
-        f"{pair} • {tf} • {arrow}\n"
-        f"Động lượng ✅ → {ref_name} ✅ → Rút chân ✅ → Xác nhận ✅\n"
-        f"Nến xác nhận lúc: {t} (GMT+7)\n\n"
-        f"{gia}"
-        f"Vùng tham chiếu: {fmt(st['level'], pair)}\n"
-        f"Entry (giá đóng cửa nến xác nhận): {fmt(st['entry'], pair)}\n"
-        f"SL: {fmt(st['sl'], pair)}\n"
-        f"TP ({edge}): {fmt(st['tp'], pair)}\n"
-        f"R:R ≈ 1:{st['rr']:.1f}\n\n"
-        "Vào lệnh ngay khi nến xác nhận đóng cửa, không chờ giá hồi.\n"
-        "(Chỉ là gợi ý, tự kiểm tra biểu đồ trước khi vào lệnh.)"
-    )
-
-
-def run_strategy2(pair, tf, df, times, state, price=None):
-    o = df["Open"].to_numpy(dtype=float)
-    h = df["High"].to_numpy(dtype=float)
-    l = df["Low"].to_numpy(dtype=float)
-    c = df["Close"].to_numpy(dtype=float)
-    N = len(c)
-    # ngày giao dịch forex bắt đầu 22:00 UTC (5 giờ chiều New York, giờ mùa đông)
-    day = np.array([(t + timedelta(hours=2)).date().toordinal() for t in times])
-    for side in ("BUY", "SELL"):
-        if side == "BUY":
-            sets = find_setups2(o, h, l, c, day)
-        else:
-            raw = find_setups2(-o, -l, -h, -c, day)
-            sets = []
-            for r in raw:
-                r = dict(r)
-                for key in ("entry", "sl", "tp", "level"):
-                    r[key] = -r[key]
-                sets.append(r)
-        for st in sets:
-            key = f"{pair}|{tf}|{side}|{times[st['r']].isoformat()}|S2"
-            if key in state:
-                continue
-            if st["status"] == "invalid":
-                continue
-            if N - 1 - st["k"] > RECENT_BARS[tf]:
-                continue
-            send_telegram(build_msg2(pair, tf, side, st, times[st["k"]], price))
-            state[key] = "sent"
+def ev_key(pair, sign, ev):
+    return f"{pair}|M15|{'BUY' if sign > 0 else 'SELL'}|{ev['zone_time'].isoformat()}|TG-{ev['kind']}"
 
 
 def main():
+    now = datetime.now(timezone.utc)
     if "--test" in sys.argv:
-        send_telegram("✅ Bot quét tín hiệu đã kết nối Telegram thành công.")
-        return
+        frames = get_frames(PAIRS[0], now)
+        evs = scan_pair(PAIRS[0], frames) if frames else []
+        if evs:
+            sign, ev = ([x for x in evs if x[1]["kind"] == "order"] or evs)[-1]
+            ok = send_telegram("🧪 TIN THỬ, tín hiệu cũ, không vào lệnh.\n\n" + build_msg(PAIRS[0], ev, sign), True,
+                               draw(PAIRS[0], ev, sign, *frames[:2]))
+        else:
+            ok = send_telegram("🧪 Bot Trading Geek đã kết nối Telegram. Hiện chưa có vùng nào để vẽ thử.", True)
+        sys.exit(0 if ok else 1)
 
     state = load_state()
     weekly_heartbeat(state)
+    errors = 0
     for pair in PAIRS:
-        for tf in TIMEFRAMES:
-            try:
-                df = get_data(pair, tf)
-            except Exception as e:
-                print(pair, tf, "lỗi dữ liệu:", e)
+        try:
+            frames = get_frames(pair, now)
+            if frames is None or min(map(len, frames)) < 60:
+                print(pair, "không đủ dữ liệu"); errors += 1
                 continue
-            if df is None:
-                print(pair, tf, "không có dữ liệu")
-                continue
-            times = list(df.index)
-            h = df["High"].to_numpy(dtype=float)
-            l = df["Low"].to_numpy(dtype=float)
-            c = df["Close"].to_numpy(dtype=float)
-            N = len(c)
-            price = last_price(pair, tf)
-
-            if tf in STRAT2_TIMEFRAMES:
+            evs = scan_pair(pair, frames)
+            print(pair, "nến M5 cuối", frames[0].index[-1], "| sự kiện trong cửa sổ:", len(evs))
+            for sign, ev in evs:
+                key = ev_key(pair, sign, ev)
+                if key in state or now - ev["time"] > timedelta(minutes=MAX_AGE_MIN):
+                    continue
+                if ev["kind"] == "touch" and (not SEND_TOUCH or not in_session(ev["time"])):
+                    continue
+                if ev["kind"] == "order" and ev["status"] in ("sl", "tp", "huy"):
+                    continue  # đã xong hoặc đã hủy trước khi kịp gửi
                 try:
-                    run_strategy2(pair, tf, df, times, state, price)
+                    photo = draw(pair, ev, sign, *frames[:2])
                 except Exception as e:
-                    print(pair, tf, "lỗi chiến lược 2:", e)
-
-            for side in (("BUY", "SELL") if STRAT1_ENABLED else ()):
-                if side == "BUY":
-                    sets = find_setups(h, l, c)
-                else:
-                    raw = find_setups(-l, -h, -c)
-                    sets = []
-                    for r in raw:
-                        r = dict(r)
-                        for key in ("top", "bottom", "sl", "tp"):
-                            r[key] = -r[key]
-                        sets.append(r)
-
-                for st in sets:
-                    key = f"{pair}|{tf}|{side}|{times[st['s']].isoformat()}"
-                    cur = state.get(key)
-                    if cur in ("done", "touched"):
-                        continue
-                    if st["status"] == "invalid":
-                        if cur is not None:
-                            state[key] = "done"
-                        continue
-                    if cur is None:
-                        if N - 1 - st["c"] > RECENT_BARS[tf]:
-                            continue
-                        send_telegram(build_msg("new", pair, tf, side, st, times[st["c"]], price))
-                        state[key] = "new"
-                        cur = "new"
-                    if SEND_TOUCH_ALERT and cur == "new" and st["status"] == "touched":
-                        send_telegram(build_msg("touch", pair, tf, side, st, times[st["c"]], price))
-                        state[key] = "touched"
+                    print(pair, "lỗi vẽ ảnh:", repr(e)); photo = None
+                if send_telegram(build_msg(pair, ev, sign), ONLY_FIRST, photo):
+                    state[key] = "sent"
+        except Exception as e:
+            print(pair, "lỗi:", repr(e)); errors += 1
     save_state(state)
+    if errors == len(PAIRS):
+        sys.exit("Không quét được cặp nào")
 
 
 if __name__ == "__main__":
