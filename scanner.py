@@ -22,7 +22,7 @@ import yfinance as yf
 
 # ===================== THÔNG SỐ (chỉnh ở đây) =====================
 PAIRS = ["GBPUSD", "EURUSD", "USDJPY", "AUDUSD", "USDCAD", "USDCHF"]
-ONLY_FIRST = False        # False = gửi tất cả người nhận; True = chỉ gửi người đầu tiên
+ONLY_FIRST = True         # True = chỉ gửi người nhận đầu tiên (chạy thử); False = gửi tất cả
 SEND_TOUCH = True         # gửi tin 1 (chạm vùng)
 MAX_AGE_MIN = 40          # chỉ gửi sự kiện xảy ra trong N phút gần nhất (bot gọi 30 phút/lần)
 PIVOT_K = 2               # số nến mỗi bên để xác nhận đỉnh/đáy
@@ -205,6 +205,7 @@ class Engine:
         self.last_ph = None          # đỉnh nội bộ M15 gần nhất chưa bị phá
         self.n15 = self.n4 = -1
         self.ph5, self.pl5 = [], []
+        self.fill_i = -1             # nến M5 mà lệnh vừa khớp
         self.reset()
 
     def reset(self):
@@ -213,6 +214,7 @@ class Engine:
     def run(self):
         for i, t in enumerate(self.m5.t):
             now = t + M5
+            self.fill(i)             # xét khớp trước: giá chạm Entry trong nến thì lệnh đã khớp, dù nến đóng phá vùng
             while self.n4 + 1 < len(self.h4.t) and self.h4.t[self.n4 + 1] + H4 <= now:
                 self.n4 += 1
                 self.st4.step(self.n4)
@@ -225,6 +227,13 @@ class Engine:
                 if t >= self.m15.t[z["bos"]] + M15 and self.m5.l[i] <= z["mid"]:
                     z["mitigated"] = True
         return self
+
+    def fill(self, i):
+        """Lệnh chờ khớp khi giá chạm Entry. Cùng nến đó chỉ xét SL, không xét TP."""
+        s, low = self.setup, self.m5.l[i]
+        if self.state != "WaitFill" or low > s["entry"]: return
+        s["status"], s["fill"], self.active["used"], self.state, self.fill_i = "khop", self.m5.t[i], True, "InTrade", i
+        if low <= s["sl"]: s["status"] = "sl"; self.reset()
 
     def step15(self, n):
         b, st = self.m15, self.st15
@@ -246,6 +255,7 @@ class Engine:
         self.zones = [z for z in self.zones if not z["dead"] or z is self.active][-60:]
         if self.active and self.state != "InTrade" and (self.active["dead"] or
                                                         (ev == "bos" and self.state != "WaitFill")):
+            if self.setup: self.setup["status"] = "huy"
             self.reset()
 
     def is_hrl(self, B):
@@ -286,6 +296,7 @@ class Engine:
         if j >= 0:
             if b.pivot_high(j): self.ph5.append(j)
             if b.pivot_low(j): self.pl5.append(j); new_pl = True
+        if self.fill_i == i: return   # lệnh vừa khớp ở nến này, đã xét trong fill()
         if self.state == "InTrade":
             s = self.setup
             if b.l[i] <= s["sl"]: s["status"] = "sl"; self.reset()
@@ -334,10 +345,7 @@ class Engine:
                 self.place(i, atr15)
         elif self.state == "WaitFill":
             s = self.setup
-            if b.l[i] <= s["entry"]:
-                s["status"], s["fill"], self.active["used"], self.state = "khop", b.t[i], True, "InTrade"
-                if b.l[i] <= s["sl"]: s["status"] = "sl"; self.reset()
-            elif b.h[i] >= s["tp"] or i - s["i"] >= PENDING_MAX_BARS or not in_session(b.t[i] + M5):
+            if b.h[i] >= s["tp"] or i - s["i"] >= PENDING_MAX_BARS or not in_session(b.t[i] + M5):
                 s["status"], self.active["used"] = "huy", True
                 self.reset()
         if self.state in ("WaitInducement", "WaitSweep", "CheckSweep", "WaitShift") and \

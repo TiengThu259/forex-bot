@@ -26,7 +26,7 @@ jobs:
           python-version: "3.11"
 
       - name: Cài thư viện
-        run: pip install yfinance pandas numpy requests matplotlib
+        run: pip install yfinance pandas numpy requests matplotlib matplotlib
 
       - name: Chạy bot
         env:
