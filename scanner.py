@@ -28,6 +28,7 @@ PAIRS = [
 ]
 ONLY_FIRST = True         # True = chỉ gửi người nhận đầu tiên (chạy thử); False = gửi tất cả
 SEND_TOUCH = True         # gửi tin 1 (chạm vùng)
+SEND_ORDER = False        # gửi tin 2 (vào lệnh: Entry/SL/TP)
 MAX_AGE_MIN = 40          # chỉ gửi sự kiện xảy ra trong N phút gần nhất (bot gọi 30 phút/lần)
 PIVOT_K = 2               # số nến mỗi bên để xác nhận đỉnh/đáy
 ATR_N = 14
@@ -588,7 +589,7 @@ def main():
         frames = get_frames(PAIRS[0], now)
         evs = scan_pair(PAIRS[0], frames) if frames else []
         if evs:
-            sign, ev = ([x for x in evs if x[1]["kind"] == "order"] or evs)[-1]
+            sign, ev = ([x for x in evs if x[1]["kind"] == ("order" if SEND_ORDER else "touch")] or evs)[-1]
             ok = send_telegram("🧪 TIN THỬ, tín hiệu cũ, không vào lệnh.\n\n" + build_msg(PAIRS[0], ev, sign), True,
                                draw(PAIRS[0], ev, sign, *frames[:2]))
         else:
@@ -611,6 +612,8 @@ def main():
                 if key in state or now - ev["time"] > timedelta(minutes=MAX_AGE_MIN):
                     continue
                 if ev["kind"] == "touch" and (not SEND_TOUCH or not in_session(ev["time"])):
+                    continue
+                if ev["kind"] == "order" and not SEND_ORDER:
                     continue
                 if ev["kind"] == "order" and ev["status"] in ("sl", "tp", "huy"):
                     continue  # đã xong hoặc đã hủy trước khi kịp gửi
