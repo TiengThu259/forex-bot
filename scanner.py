@@ -21,7 +21,11 @@ import requests
 import yfinance as yf
 
 # ===================== THÔNG SỐ (chỉnh ở đây) =====================
-PAIRS = ["GBPUSD", "EURUSD", "USDJPY", "AUDUSD", "USDCAD", "USDCHF"]
+PAIRS = [
+    "GBPUSD", "EURUSD", "USDJPY", "AUDUSD", "USDCAD", "USDCHF", "NZDUSD",
+    "EURJPY", "GBPJPY", "AUDJPY", "NZDJPY", "CADJPY", "CHFJPY",
+    "EURGBP", "EURAUD", "EURCAD", "EURCHF", "GBPAUD", "GBPCAD", "AUDCAD", "AUDNZD",
+]
 ONLY_FIRST = True         # True = chỉ gửi người nhận đầu tiên (chạy thử); False = gửi tất cả
 SEND_TOUCH = True         # gửi tin 1 (chạm vùng)
 MAX_AGE_MIN = 40          # chỉ gửi sự kiện xảy ra trong N phút gần nhất (bot gọi 30 phút/lần)
