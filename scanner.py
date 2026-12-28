@@ -20,6 +20,8 @@ import pandas as pd
 import requests
 import yfinance as yf
 
+from news import daily_news
+
 # ===================== THÔNG SỐ (chỉnh ở đây) =====================
 PAIRS = [
     "GBPUSD", "EURUSD", "USDJPY", "AUDUSD", "USDCAD", "USDCHF", "NZDUSD",
@@ -532,11 +534,9 @@ def load_state():
 
 
 def save_state(state):
-    hb = state.pop("_heartbeat", None)
-    keys = list(state.keys())[-300:]
-    state = {k: state[k] for k in keys}
-    if hb:
-        state["_heartbeat"] = hb
+    meta = {k: v for k, v in state.items() if k.startswith("_")}   # _heartbeat, _news: không bị cắt bớt
+    keys = [k for k in state if not k.startswith("_")][-300:]
+    state = {**{k: state[k] for k in keys}, **meta}
     with open(STATE_FILE, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False, indent=0)
 
@@ -598,6 +598,7 @@ def main():
 
     state = load_state()
     weekly_heartbeat(state)
+    daily_news(state, lambda text: send_telegram(text, ONLY_FIRST))
     errors = 0
     for pair in PAIRS:
         try:
