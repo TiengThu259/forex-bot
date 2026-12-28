@@ -1,5 +1,5 @@
-"""Tin Telegram mỗi ngày: lịch tin đỏ (ảnh hưởng mạnh) từ 12:00 hôm nay đến 13:00 hôm sau, giờ VN.
-Lấy dư 1 giờ để tin ra sát 12:00 hôm sau vẫn được báo trước.
+"""Tin Telegram mỗi ngày: lịch tin đỏ (ảnh hưởng mạnh) từ 7:00 hôm nay đến 8:00 hôm sau, giờ VN.
+Lấy dư 1 giờ để tin ra sát 7:00 hôm sau vẫn được báo trước.
 
 Nguồn: file lịch tuần của Forex Factory, chỉ có Chủ nhật - thứ Bảy của tuần hiện tại.
 Lỗi ở đây không được làm hỏng phần quét vùng: daily_news() tự bắt mọi lỗi.
@@ -10,12 +10,12 @@ from zoneinfo import ZoneInfo
 import requests
 
 URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
-START_H = 12                 # giờ VN bắt đầu
+START_H = 7                 # giờ VN bắt đầu
 AVOID = timedelta(minutes=30)
 WARN_AFTER = 4               # sau N lượt không tải được lịch thì báo cho người dùng
 VN = timezone(timedelta(hours=7))
 NY = ZoneInfo("America/New_York")
-SESSIONS = [("CHIỀU NAY VÀ PHIÊN ÂU", 12, 19), ("PHIÊN MỸ", 19, 29), ("PHIÊN Á SÁNG HÔM SAU", 29, 37)]  # giờ VN, 29 = 5:00 hôm sau
+SESSIONS = [("PHIÊN Á SÁNG NAY", 7, 14), ("PHIÊN ÂU", 14, 19), ("PHIÊN MỸ", 19, 29), ("RẠNG SÁNG MAI", 29, 32)]  # giờ VN, 29 = 5:00 hôm sau
 DAYS = ["thứ Hai", "thứ Ba", "thứ Tư", "thứ Năm", "thứ Sáu", "thứ Bảy", "Chủ nhật"]
 # Họp lãi suất của mọi ngân hàng trung ương luôn được báo, kể cả khi nguồn không xếp mức đỏ.
 BANK = ["federal funds rate", "refinancing rate", "bank rate", "cash rate", "policy rate", "overnight rate",
@@ -44,7 +44,7 @@ def fetch_calendar():
 
 
 def window(now):
-    """Khoảng 25 giờ của ngày hiện tại, hoặc None nếu chưa tới 12:00 giờ VN hay là cuối tuần."""
+    """Khoảng 25 giờ của ngày hiện tại, hoặc None nếu chưa tới 7:00 giờ VN hay là cuối tuần."""
     x = now.astimezone(VN)
     if x.hour < START_H or x.weekday() > 4:
         return None
@@ -74,6 +74,11 @@ def span(t, c, title):
     return t - AVOID, t + AVOID
 
 
+def when(t, c, title):
+    """Thời điểm dùng để xếp tin vào ngày và phiên. BOJ: giờ trong nguồn chỉ là ước tính, lấy đầu khoảng nên tránh."""
+    return span(t, c, title)[0] if boj_decision(c, title) else t
+
+
 def red_events(raw, a, b):
     """Tin cần báo trong [a, b): (giờ VN, đồng tiền, tên, đỏ?). Báo lỗi nếu file không phải của tuần này,
     để không nói nhầm 'không có tin'."""
@@ -86,7 +91,8 @@ def red_events(raw, a, b):
         raise ValueError("lịch không phải của tuần này")
     if not {e.get("impact") for _, e in ev} & {"High", "Medium", "Low"}:
         raise ValueError("lịch đổi định dạng mức ảnh hưởng")
-    return sorted({(t.astimezone(VN), e["country"], e["title"], e["impact"] == "High") for t, e in ev if wanted(e) and a <= t < b})
+    out = {(t.astimezone(VN), e["country"], e["title"], e["impact"] == "High") for t, e in ev if wanted(e)}
+    return sorted((x for x in out if a <= when(*x[:3]) < b), key=lambda x: (when(*x[:3]), x))
 
 
 def merge(spans):
@@ -116,17 +122,18 @@ def build(ev, a, b):
             n0 = len(L)
             for t, c, n, red in ev:
                 boj = boj_decision(c, n)
-                if base + timedelta(hours=h0) <= (span(t, c, n)[0] if boj else t) < base + timedelta(hours=h1):
+                if base + timedelta(hours=h0) <= when(t, c, n) < base + timedelta(hours=h1):
                     L.append(f"{'🔴' if red else '🟠'} {'Khoảng 9:30-11:00' if boj else format(t, '%H:%M')}  {'Tất cả' if c == 'All' else c}  {name(n)}")
             if len(L) == n0:
                 L.append("Không có tin lớn")
         L += ["", "⛔ TRÁNH GIAO DỊCH"]
         sp = [(span(t, c, n), c) for t, c, n, _ in ev]
         for x, y in merge([q for q, _ in sp]):
-            cur = sorted({"mọi đồng tiền" if c == "All" else c for (p, q), c in sp if x <= p and q <= y})
+            hit = {c for (p, q), c in sp if x <= p and q <= y}
+            if "CNY" in hit:   # không quét cặp CNY; tin Trung Quốc chủ yếu ảnh hưởng AUD và NZD
+                hit = hit - {"CNY"} | {"AUD", "NZD"}
+            cur = sorted("mọi đồng tiền" if c == "All" else c for c in hit)
             L.append(f"{hm(x)} – {hm(y)}: các cặp có {', '.join(cur)}")
-    if a.weekday() == 4:
-        L += ["", "Chưa gồm sáng thứ Hai."]
     return "\n".join(L + ["", "Nguồn: Forex Factory. Giờ ra tin có thể thay đổi."])
 
 
