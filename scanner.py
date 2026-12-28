@@ -53,6 +53,8 @@ MIN_STOP_PIPS = 5
 MAX_STOP_ATR = 2.0
 PENDING_MAX_BARS = 24
 SESSION = (8, 17)         # giờ London, tự đổi theo giờ mùa hè
+TOUCH_FROM_VN = 7         # gửi tin chạm vùng từ giờ này đến 24:00 giờ VN, thứ 2 - thứ 6
+ASIA_CCY = ("AUD", "NZD", "JPY")   # trước phiên London chỉ báo các cặp có đồng tiền này
 STATE_FILE = "state.json"
 # ===================================================================
 
@@ -389,6 +391,15 @@ def in_session(t):
     return x.weekday() < 5 and SESSION[0] <= x.hour + x.minute / 60 <= SESSION[1]
 
 
+def touch_ok(pair, t):
+    """Có gửi tin chạm vùng của cặp này lúc t không (t = lúc nến M5 đóng). Trừ 1 phút để nến đóng đúng 24:00
+    vẫn thuộc ngày hôm đó. Từ phiên London (15:00, mùa hè 14:00 giờ VN) trở đi báo mọi cặp."""
+    x = t.astimezone(VN_TZ) - timedelta(minutes=1)
+    if x.weekday() > 4 or x.hour < TOUCH_FROM_VN:
+        return False
+    return x.hour >= 15 or in_session(t) or any(c in pair for c in ASIA_CCY)
+
+
 # --------------------------- ẢNH VÀ CHỮ ---------------------------
 def pip_of(pair):
     return 0.01 if "JPY" in pair else 0.0001
@@ -600,7 +611,11 @@ def main():
     weekly_heartbeat(state)
     daily_news(state, lambda text: send_telegram(text, ONLY_FIRST))
     errors = 0
-    for pair in PAIRS:
+    # bỏ qua cặp chắc chắn không có tin để gửi ở lượt này, đỡ tải Yahoo
+    old = now - timedelta(minutes=MAX_AGE_MIN)
+    pairs = [p for p in PAIRS if SEND_ORDER or touch_ok(p, now) or touch_ok(p, old)]
+    print("Quét", len(pairs), "cặp")
+    for pair in pairs:
         try:
             frames = get_frames(pair, now)
             if frames is None or min(map(len, frames)) < 60:
@@ -612,7 +627,7 @@ def main():
                 key = ev_key(pair, sign, ev)
                 if key in state or now - ev["time"] > timedelta(minutes=MAX_AGE_MIN):
                     continue
-                if ev["kind"] == "touch" and (not SEND_TOUCH or not in_session(ev["time"])):
+                if ev["kind"] == "touch" and (not SEND_TOUCH or not touch_ok(pair, ev["time"])):
                     continue
                 if ev["kind"] == "order" and not SEND_ORDER:
                     continue
@@ -627,7 +642,7 @@ def main():
         except Exception as e:
             print(pair, "lỗi:", repr(e)); errors += 1
     save_state(state)
-    if errors == len(PAIRS):
+    if pairs and errors == len(pairs):
         sys.exit("Không quét được cặp nào")
 
 

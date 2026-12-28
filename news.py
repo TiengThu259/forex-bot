@@ -17,6 +17,10 @@ VN = timezone(timedelta(hours=7))
 NY = ZoneInfo("America/New_York")
 SESSIONS = [("CHIỀU NAY VÀ PHIÊN ÂU", 12, 19), ("PHIÊN MỸ", 19, 29), ("PHIÊN Á SÁNG HÔM SAU", 29, 37)]  # giờ VN, 29 = 5:00 hôm sau
 DAYS = ["thứ Hai", "thứ Ba", "thứ Tư", "thứ Năm", "thứ Sáu", "thứ Bảy", "Chủ nhật"]
+# Họp lãi suất của mọi ngân hàng trung ương luôn được báo, kể cả khi nguồn không xếp mức đỏ.
+BANK = ["federal funds rate", "refinancing rate", "bank rate", "cash rate", "policy rate", "overnight rate",
+        "monetary policy statement", "rate statement", "fomc statement", "press conference"]
+BANK_BAN = ["treasury", "prime minister"]
 # Cụm đứng trước được xét trước. Không khớp cụm nào thì chỉ in tên gốc.
 NAMES = [
     ("adp non-farm", "Việc làm tư nhân ADP"), ("non-farm employment", "Bảng lương phi nông nghiệp (NFP)"),
@@ -25,7 +29,8 @@ NAMES = [
     ("employment change", "Thay đổi việc làm"), ("jolts", "Số việc làm đang tuyển"),
     ("pce price", "Lạm phát PCE"), ("cpi", "Lạm phát CPI"), ("ppi", "Giá sản xuất PPI"),
     ("retail sales", "Doanh số bán lẻ"), ("gdp", "GDP"), ("pmi", "Chỉ số PMI"),
-    ("minutes", "Biên bản họp ngân hàng trung ương"), ("press conference", "Họp báo ngân hàng trung ương"),
+    ("boj outlook", "Báo cáo triển vọng BOJ"), ("boj summary", "Tóm tắt ý kiến họp BOJ"), ("boj policy rate", "Lãi suất Nhật (BOJ)"),
+    ("minutes", "Biên bản họp ngân hàng trung ương"), ("boj press", "Họp báo BOJ"), ("press conference", "Họp báo ngân hàng trung ương"),
     ("federal funds rate", "Lãi suất Fed"), ("refinancing rate", "Lãi suất ECB"), ("bank rate", "Lãi suất Anh"),
     ("cash rate", "Lãi suất"), ("policy rate", "Lãi suất"), ("overnight rate", "Lãi suất Canada"),
     ("statement", "Tuyên bố chính sách"), ("speaks", "Phát biểu"), ("testifies", "Điều trần"),
@@ -47,8 +52,31 @@ def window(now):
     return a, a + timedelta(hours=25)
 
 
+def wanted(e):
+    n, imp = e["title"].lower(), e.get("impact")
+    if imp == "High":
+        return True
+    if imp not in ("Medium", "Low"):
+        return False
+    return (any(k in n for k in BANK) and not any(k in n for k in BANK_BAN)) or (imp == "Medium" and "boj" in n)
+
+
+def boj_decision(c, title):
+    n = title.lower()
+    return c == "JPY" and ("policy rate" in n or "monetary policy statement" in n)
+
+
+def span(t, c, title):
+    """Khoảng nên tránh. BOJ không có giờ công bố cố định (thường 9:30-11:00 giờ VN) nên tránh cả 9:00-12:00."""
+    if boj_decision(c, title):
+        d = (t + timedelta(days=1) if t.hour >= 12 else t).replace(minute=0, second=0, microsecond=0)
+        return d.replace(hour=9), d.replace(hour=12)
+    return t - AVOID, t + AVOID
+
+
 def red_events(raw, a, b):
-    """Tin đỏ trong [a, b). Báo lỗi nếu file không phải của tuần này, để không nói nhầm 'không có tin'."""
+    """Tin cần báo trong [a, b): (giờ VN, đồng tiền, tên, đỏ?). Báo lỗi nếu file không phải của tuần này,
+    để không nói nhầm 'không có tin'."""
     ev = [(datetime.fromisoformat(e["date"].replace("Z", "+00:00")), e) for e in raw]
     if any(t.tzinfo is None for t, _ in ev):
         raise ValueError("lịch thiếu múi giờ")
@@ -58,17 +86,16 @@ def red_events(raw, a, b):
         raise ValueError("lịch không phải của tuần này")
     if not {e.get("impact") for _, e in ev} & {"High", "Medium", "Low"}:
         raise ValueError("lịch đổi định dạng mức ảnh hưởng")
-    out = {(t.astimezone(VN), e["country"], e["title"]) for t, e in ev if e.get("impact") == "High" and a <= t < b}
-    return sorted(out)
+    return sorted({(t.astimezone(VN), e["country"], e["title"], e["impact"] == "High") for t, e in ev if wanted(e) and a <= t < b})
 
 
-def merge(times):
+def merge(spans):
     out = []
-    for t in sorted(times):
-        if out and t - AVOID <= out[-1][1]:
-            out[-1][1] = t + AVOID
+    for x, y in sorted(spans):
+        if out and x <= out[-1][1]:
+            out[-1][1] = max(out[-1][1], y)
         else:
-            out.append([t - AVOID, t + AVOID])
+            out.append([x, y])
     return out
 
 
@@ -81,16 +108,22 @@ def build(ev, a, b):
     hm = lambda t: t.strftime("%H:%M") + ("" if t.date() == a.date() else f" ({t:%d/%m})")
     L = [f"📅 TIN LỚN – {DAYS[a.weekday()]} {a:%d/%m}", f"Từ {a:%H:%M} {a:%d/%m} đến {b:%H:%M} {b:%d/%m} (giờ VN)"]
     if not ev:
-        L += ["", "✅ Không có tin đỏ trong khoảng này."]
+        L += ["", "✅ Không có tin lớn trong khoảng này."]
     else:
         base = a.replace(hour=0)
         for s, h0, h1 in SESSIONS:
             L += ["", s]
-            part = [e for e in ev if base + timedelta(hours=h0) <= e[0] < base + timedelta(hours=h1)]
-            L += [f"🔴 {t:%H:%M}  {'Tất cả' if c == 'All' else c}  {name(n)}" for t, c, n in part] or ["Không có tin đỏ"]
+            n0 = len(L)
+            for t, c, n, red in ev:
+                boj = boj_decision(c, n)
+                if base + timedelta(hours=h0) <= (span(t, c, n)[0] if boj else t) < base + timedelta(hours=h1):
+                    L.append(f"{'🔴' if red else '🟠'} {'Khoảng 9:30-11:00' if boj else format(t, '%H:%M')}  {'Tất cả' if c == 'All' else c}  {name(n)}")
+            if len(L) == n0:
+                L.append("Không có tin lớn")
         L += ["", "⛔ TRÁNH GIAO DỊCH"]
-        for x, y in merge({e[0] for e in ev}):
-            cur = sorted({"mọi đồng tiền" if e[1] == "All" else e[1] for e in ev if x <= e[0] <= y})
+        sp = [(span(t, c, n), c) for t, c, n, _ in ev]
+        for x, y in merge([q for q, _ in sp]):
+            cur = sorted({"mọi đồng tiền" if c == "All" else c for (p, q), c in sp if x <= p and q <= y})
             L.append(f"{hm(x)} – {hm(y)}: các cặp có {', '.join(cur)}")
     if a.weekday() == 4:
         L += ["", "Chưa gồm sáng thứ Hai."]
