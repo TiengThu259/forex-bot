@@ -144,5 +144,6 @@
 "EURUSD|M15|SELL|2026-12-24T20:45:00+00:00|S2": "sent",
 "NZDJPY|H1|SELL|2026-12-25T01:00:00+00:00|S2": "sent",
 "AUDUSD|M15|BUY|2026-12-28T12:15:00+00:00|TG-touch": "sent",
-"_heartbeat": "2026-W53"
+"_heartbeat": "2026-W53",
+"_news": "2026-12-28"
 }
