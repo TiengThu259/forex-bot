@@ -456,7 +456,7 @@ def draw(pair, ev, sign, m5, m15):
     fig, axs = plt.subplots(2 if order else 1, 1, figsize=(10.8, 13.5 if order else 9.6), dpi=100, squeeze=False,
                             gridspec_kw=dict(height_ratios=[1, 1.15]) if order else None)
     ax, tz = axs[0][0], pd.Timestamp(ev["zone_time"])
-    ten = "VÙNG CẦU" if sign > 0 else "VÙNG CUNG"
+    ten = "VÙNG MUA" if sign > 0 else "VÙNG BÁN"
     # --- M15 ---
     # nến M15 chứa lúc chạm có thể chưa đóng -> ghép từ M5 đã có tới lúc báo
     t_ev = pd.Timestamp(ev["time"])
@@ -519,12 +519,11 @@ def build_msg(pair, ev, sign):
     r, buy = real(ev, sign), sign > 0
     p = lambda x: fmt(x, pair)
     t = ev["time"].astimezone(VN_TZ).strftime("%H:%M %d/%m")
-    zone = f"{'Vùng cầu' if buy else 'Vùng cung'} M15: {p(r['bot'])} – {p(r['top'])}"
+    zone = f"{'Vùng mua' if buy else 'Vùng bán'} M15: {p(r['bot'])} – {p(r['top'])}"
     trend = f"Xu hướng H4 và M15: {'tăng' if buy else 'giảm'}"
     if ev["kind"] == "touch":
-        return (f"🎯 {pair} – GIÁ CHẠM {'VÙNG CẦU' if buy else 'VÙNG CUNG'}\n"
+        return (f"🎯 {pair} – GIÁ CHẠM {'VÙNG MUA' if buy else 'VÙNG BÁN'}\n"
                 f"{zone}\n{trend}\nLúc: {t} (giờ VN)\n\n"
-                f"⏳ CHƯA vào lệnh. Chờ M5 quét thanh khoản rồi đóng cửa {'vượt đỉnh' if buy else 'thủng đáy'} gần nhất.\n"
                 f"❌ Bỏ vùng nếu M15 đóng cửa {'dưới ' + p(r['bot']) if buy else 'trên ' + p(r['top'])}.")
     pips = abs(r["entry"] - r["sl"]) / pip_of(pair)
     st = {"khop": "Giá đã hồi về Entry trước khi tin này được gửi, kiểm tra giá hiện tại."}.get(
