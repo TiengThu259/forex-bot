@@ -28,7 +28,7 @@ PAIRS = [
     "EURJPY", "GBPJPY", "AUDJPY", "NZDJPY", "CADJPY", "CHFJPY",
     "EURGBP", "EURAUD", "EURCAD", "EURCHF", "GBPAUD", "GBPCAD", "AUDCAD", "AUDNZD",
 ]
-ONLY_FIRST = True         # True = chỉ gửi người nhận đầu tiên (chạy thử); False = gửi tất cả
+ONLY_FIRST = False        # True = chỉ gửi người nhận đầu tiên (chạy thử); False = gửi tất cả
 SEND_TOUCH = True         # gửi tin 1 (chạm vùng)
 SEND_ORDER = False        # gửi tin 2 (vào lệnh: Entry/SL/TP)
 MAX_AGE_MIN = 40          # chỉ gửi sự kiện xảy ra trong N phút gần nhất (bot gọi 30 phút/lần)
